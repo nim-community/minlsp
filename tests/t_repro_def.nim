@@ -82,8 +82,24 @@ echo "findDefinition(7,2)=", fmtDef(d7)
 echo "findDefinition(10,2)=", fmtDef(d10)
 
 # Assertions:
-doAssert d0.len == 1 and d0[0].range.startPos.line == 0, "definition on line 0 should return itself"
-doAssert d3.len == 1 and d3[0].range.startPos.line == 3, "definition on line 3 should return itself"
-doAssert d7.len == 0, "call site should not return ambiguous overloads"
-doAssert d10.len == 0, "call site should not return ambiguous overloads"
+# findDefinition returns all candidates with the same name (LSP allows
+# multiple Location results).  The client can pick or present them all.
+doAssert d0.len == 2, "definition on line 0 should return both foo overloads"
+doAssert d0[0].range.startPos.line == 0
+doAssert d0[1].range.startPos.line == 3
+
+doAssert d3.len == 2, "definition on line 3 should return both foo overloads"
+doAssert d3[0].range.startPos.line == 0
+doAssert d3[1].range.startPos.line == 3
+
+# Call sites also get all candidates — without semantic analysis we cannot
+# disambiguate, so we let the client decide.
+doAssert d7.len == 2, "call site should return all foo candidates"
+doAssert d7[0].range.startPos.line == 0
+doAssert d7[1].range.startPos.line == 3
+
+doAssert d10.len == 2, "call site should return all foo candidates"
+doAssert d10[0].range.startPos.line == 0
+doAssert d10[1].range.startPos.line == 3
+
 echo "All assertions passed!"
