@@ -204,19 +204,26 @@ proc extractWordAtPosition(content: string, line, character: int): tuple[word: s
 proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): seq[Location] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
+  let inOpenFiles = lsp.openFiles.hasKey(filePath)
   let content = lsp.openFiles.getOrDefault(filePath, "")
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
+  stderr.writeLine("[minlsp] findDefinition file=" & filePath & " line=" & $line & " col=" & $character & " inOpenFiles=" & $inOpenFiles & " contentLen=" & $content.len & " word='" & word & "'")
   if word.len == 0:
+    stderr.writeLine("[minlsp]   -> empty word (cursor on whitespace/punctuation or file not tracked), returning none")
     return @[]
 
   let defKinds = {tkProc, tkFunc, tkMethod, tkMacro, tkTemplate, tkType, tkVar, tkLet, tkConst}
   let candidates = lsp.tagIndex.getOrDefault(word)
+  stderr.writeLine("[minlsp]   tagIndex has " & $candidates.len & " entries for '" & word & "'")
+  for i, tag in candidates:
+    stderr.writeLine("[minlsp]     cand[" & $i & "] kind=" & $tag.kind & " file=" & tag.file & " line=" & $tag.line)
 
   # Return all definition candidates with matching name.
   # Without semantic analysis we cannot disambiguate overloads at call sites,
   # so the client (or user) can pick from the list.
   for tag in candidates:
     if tag.kind notin defKinds:
+      stderr.writeLine("[minlsp]     skipping kind=" & $tag.kind & " (not in defKinds)")
       continue
     result.add(Location(
       uri: pathToUri(tag.file),
@@ -225,6 +232,7 @@ proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): s
         endPos: Position(line: tag.line - 1, character: word.len)
       )
     ))
+  stderr.writeLine("[minlsp]   -> returning " & $result.len & " locations")
 
 proc tagToCompletionKind(k: TagKind): CompletionItemKind =
   case k
