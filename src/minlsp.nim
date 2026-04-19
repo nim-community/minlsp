@@ -212,19 +212,19 @@ proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): s
   let defKinds = {tkProc, tkFunc, tkMethod, tkMacro, tkTemplate, tkType, tkVar, tkLet, tkConst}
   let candidates = lsp.tagIndex.getOrDefault(word)
 
-  # Only return a result when the cursor is on the definition line itself.
-  # Without semantic analysis we cannot disambiguate overloads at call sites.
+  # Return all definition candidates with matching name.
+  # Without semantic analysis we cannot disambiguate overloads at call sites,
+  # so the client (or user) can pick from the list.
   for tag in candidates:
     if tag.kind notin defKinds:
       continue
-    if tag.file == filePath and (tag.line - 1) == line:
-      return @[Location(
-        uri: pathToUri(tag.file),
-        range: Range(
-          startPos: Position(line: tag.line - 1, character: 0),
-          endPos: Position(line: tag.line - 1, character: 0)
-        )
-      )]
+    result.add(Location(
+      uri: pathToUri(tag.file),
+      range: Range(
+        startPos: Position(line: tag.line - 1, character: 0),
+        endPos: Position(line: tag.line - 1, character: word.len)
+      )
+    ))
 
 proc tagToCompletionKind(k: TagKind): CompletionItemKind =
   case k
