@@ -27,6 +27,10 @@ minlsp provides IDE-like features for Nim code by leveraging ctags for fast and 
   - ✅ Find References - Find all references to a symbol
   - ✅ Signature Help - Show function signatures while typing
   - ✅ Document Symbols - List all symbols in a document
+  - ✅ Rename - Text-based workspace rename
+  - ✅ Workspace Symbols - Search symbols across the workspace
+  - ✅ Document Formatting - Format with `nimpretty` when available
+  - ✅ Diagnostics - Syntax errors from the Nim parser
 
 ### Supported Symbol Types
 
@@ -83,10 +87,11 @@ minlsp writes debug logs to `~/.minlsp/minlsp.log` in your home directory. This 
 
 minlsp consists of:
 
-1. **LSP Protocol Handler** - Handles JSON-RPC communication
-2. **ntagger Integration** - Uses ntagger for parsing Nim files and generating ctags
-3. **Symbol Cache** - Caches tags for fast lookups
-4. **File Manager** - Tracks open files and their contents
+1. **LSP Protocol Handler** (`baseprotocol.nim`, `minlsp.nim`) - Handles JSON-RPC framing and requests
+2. **ntagger Integration** (`ntagger.nim`) - Parses Nim files and extracts symbol tags
+3. **Symbol Cache** - Caches tags in a name index for fast lookups
+4. **File Manager** - Tracks open files and parses in-memory buffer contents
+5. **Logger** (`logger.nim`) - Writes debug logs to `~/.minlsp/minlsp.log`
 
 ## How It Works
 
@@ -111,6 +116,8 @@ minlsp/
 ├── src/
 │   ├── minlsp.nim           # Main LSP server implementation
 │   └── minlsp/
+│       ├── baseprotocol.nim # JSON-RPC framing and URI helpers
+│       ├── logger.nim       # File/stderr logging
 │       └── ntagger.nim      # ctags generator integration
 ├── tests/
 │   ├── minlsp/              # Core LSP tests
@@ -132,7 +139,8 @@ minlsp/
 | Find References | ✅ | ✅ | ✅ |
 | Signature Help | ✅ | ✅ | ✅ |
 | Rename | ✅ (text-based) | ❌ | ✅ |
-| Formatting | ❌ | ✅ | ✅ |
+| Formatting | ✅ (requires `nimpretty`) | ✅ | ✅ |
+| Diagnostics | ✅ (syntax only) | ✅ | ✅ |
 | Memory Usage | Low | Medium | Low |
 | Startup Time | Fast | Medium | Medium |
 
@@ -140,9 +148,11 @@ minlsp trades some advanced features for speed and simplicity.
 
 ## Limitations
 
-- No semantic analysis (type checking, error reporting)
-- No code formatting
-- Rename and Find References are workspace-wide text-based, not semantic (may match unrelated identifiers with the same name)
+- No semantic analysis or type checking; diagnostics are limited to parser syntax errors
+- Formatting requires `nimpretty` on `PATH`
+- Rename and Find References are project-wide text-based, not semantic (may match unrelated identifiers in comments/strings)
+- Completion uses tag-based prefix matching rather than type-aware member resolution
+- Standard library and dependency files are indexed for navigation but excluded from workspace-wide edits
 
 ## Contributing
 

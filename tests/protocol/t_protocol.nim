@@ -190,4 +190,31 @@ block unsupported_encoding:
   except UnsupportedEncoding:
     discard
 
+
+block uri_to_path_decodes_percent_escapes:
+  doAssert uriToPath("file:///tmp/a%20b%23c.nim") == "/tmp/a b#c.nim"
+  doAssert uriToPath("file://localhost/home/user/test.nim") == "/home/user/test.nim"
+
+block path_to_uri_encodes_special_characters:
+  let originalPath = "/tmp/a b#c.nim"
+  let uri = pathToUri(originalPath)
+  doAssert uri == "file:///tmp/a%20b%23c.nim"
+  doAssert uriToPath(uri) == originalPath
+
+block read_frame_headers_are_case_insensitive:
+  let jsonContent = """{"jsonrpc":"2.0","id":1,"result":{}}"""
+  let frame = "content-length: " & $jsonContent.len & "\r\n" &
+              "content-type: application/vscode-jsonrpc; charset=UTF-8\r\n" &
+              "\r\n" & jsonContent
+  var ss = newStringStream(frame)
+  doAssert ss.readFrame() == jsonContent
+
+block read_frame_eof_raises_ioerror:
+  var ss = newStringStream("")
+  try:
+    discard ss.readFrame()
+    doAssert false, "Expected IOError on EOF"
+  except IOError:
+    discard
+
 # Tests pass silently - only output on failure

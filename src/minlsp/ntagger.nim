@@ -1,6 +1,7 @@
-import std/[os, strutils, algorithm, parseopt, osproc, threadpool]
+import std/[os, strutils, algorithm, parseopt, osproc, threadpool, tables]
 
-import compiler/[ast, syntaxes, options, idents, msgs, pathutils, renderer, lineinfos]
+import compiler/[ast, syntaxes, options, idents, msgs, pathutils, renderer, lineinfos, lexer]
+from compiler/parser import parseString
 
 type
   TagKind* = enum
@@ -13,10 +14,16 @@ type
     name*: string
     file*: string
     line*: int
+    col*: int
     kind*: TagKind
     signature*: string
     docComment*: string
     normName*: string
+
+  SyntaxDiagnostic* = object
+    message*: string
+    line*: int
+    col*: int
 
 proc tagKindName*(k: TagKind): string =
   case k
@@ -69,10 +76,10 @@ proc extractDocComment(n: PNode): string =
   ""
 
 proc addTag(tags: var seq[Tag], file: string, line: int, name: string, k: TagKind,
-            signature = "", docComment = "") =
+            signature = "", docComment = "", col = 0) =
   if name.len == 0:
     return
-  tags.add Tag(name: name, file: file, line: line, kind: k,
+  tags.add Tag(name: name, file: file, line: line, col: col, kind: k,
       signature: signature, docComment: docComment, normName: nimIdentNormalize(name))
 
 proc nodeName(n: PNode): string =
@@ -114,6 +121,20 @@ proc isExportedName(n: PNode): bool =
     result = isExportedName(n[0])
   else:
     result = false
+
+proc nameCol(n: PNode): int =
+  ## Extracts a 0-based column for the identifier represented by `n`.
+  if n.isNil:
+    return 0
+  case n.kind
+  of nkPostfix:
+    if n.len > 1: result = nameCol(n[1])
+  of nkPragmaExpr:
+    if n.len > 0: result = nameCol(n[0])
+  of nkAccQuoted:
+    if n.len > 0: result = nameCol(n[0])
+  else:
+    result = max(0, int(n.info.col))
 
 proc buildSignature(n: PNode): string =
   ## Builds a Nim-like signature string for routine definition nodes.
@@ -209,7 +230,8 @@ proc collectFields(body: PNode, file: string, tags: var seq[Tag]) =
             if fieldName.len > 0:
               addTag(tags, file, int(discNode.info.line), fieldName, tkVar,
                      signature = ": " & $discNode[^2],
-                     docComment = extractDocComment(discNode))
+                     docComment = extractDocComment(discNode),
+                     col = nameCol(fieldNode))
         for b in 1 ..< child.len:
           collectFields(child[b], file, tags)
       elif child.kind == nkRecList:
@@ -229,53 +251,69 @@ proc collectTagsFromAst(n: PNode, file: string, tags: var seq[Tag],
   of nkProcDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkProc, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkProc, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkFuncDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkFunc, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkFunc, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkMethodDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkMethod, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkMethod, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkIteratorDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkIterator, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkIterator, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkMacroDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkMacro, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkMacro, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkTemplateDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkTemplate, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkTemplate, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkConverterDef:
     if includePrivate or isExportedName(n[namePos]):
       let name = nodeName(n[namePos])
-      addTag(tags, file, int(n.info.line), name, tkConverter, buildSignature(n), extractDocComment(n))
+      addTag(tags, file, int(n.info.line), name, tkConverter, buildSignature(n), extractDocComment(n),
+             nameCol(n[namePos]))
   of nkTypeDef:
     if n.len > 0:
       let nameNode = n[0]
       let name = nodeName(nameNode)
       if name.len > 0 and (includePrivate or isExportedName(nameNode)):
-        addTag(tags, file, int(n.info.line), name, tkType, docComment = extractDocComment(n))
+        addTag(tags, file, int(n.info.line), name, tkType, docComment = extractDocComment(n),
+               col = nameCol(nameNode))
       # Index object/record fields and enum members
       if n.len > 2:
         let typeBody = n[2]
         if typeBody.kind == nkEnumTy:
           for field in typeBody:
             if field.kind == nkEmpty: continue
-            let fieldName = if field.kind == nkEnumFieldDef and field.len > 0:
-                                nodeName(field[0])
+            let fieldNode = if field.kind == nkEnumFieldDef and field.len > 0:
+                                field[0]
                               else:
-                                nodeName(field)
+                                field
+            let fieldName = nodeName(fieldNode)
             if fieldName.len > 0:
               addTag(tags, file, int(field.info.line), fieldName, tkConst,
-                     docComment = extractDocComment(field))
+                     docComment = extractDocComment(field),
+                     col = nameCol(fieldNode))
         else:
           collectFields(typeBody, file, tags)
   of nkTypeSection, nkVarSection, nkLetSection, nkConstSection:
+    let sectionKind = case n.kind
+      of nkTypeSection: tkType
+      of nkVarSection: tkVar
+      of nkLetSection: tkLet
+      of nkConstSection: tkConst
+      else: tkVar
     for i in 0 ..< n.len:
       if n[i].kind == nkCommentStmt:
         continue
@@ -283,12 +321,19 @@ proc collectTagsFromAst(n: PNode, file: string, tags: var seq[Tag],
       if def.kind == nkTypeDef:
         collectTagsFromAst(def, file, tags, includePrivate)
         continue
-      let nameNode = def[0]
-      if includePrivate or isExportedName(nameNode):
-        let name = nodeName(nameNode)
-        let kindOffset = ord(n.kind) - ord(nkTypeSection)
-        let symKind = TagKind(ord(tkType) + kindOffset)
-        addTag(tags, file, int(def.info.line), name, symKind, docComment = extractDocComment(def))
+      if def.kind notin {nkIdentDefs, nkConstDef} or def.len < 3:
+        continue
+      let typeNode = def[^2]
+      let sig = if typeNode.kind != nkEmpty: ": " & $typeNode else: ""
+      for k in 0 ..< def.len - 2:
+        let nameNode = def[k]
+        if nameNode.kind == nkEmpty:
+          continue
+        if includePrivate or isExportedName(nameNode):
+          let name = nodeName(nameNode)
+          addTag(tags, file, int(def.info.line), name, sectionKind,
+                 signature = sig, docComment = extractDocComment(def),
+                 col = nameCol(nameNode))
   of nkStmtList:
     for i in 0 ..< n.len:
       collectTagsFromAst(n[i], file, tags, includePrivate)
@@ -304,15 +349,52 @@ proc parseNimFile(conf: ConfigRef, cache: IdentCache, file: string): PNode =
   let idx = fileInfoIdx(conf, abs)
   result = syntaxes.parseFile(idx, cache, conf)
 
-proc collectTagsForFile*(conf: ConfigRef, cache: IdentCache, file: string,
+proc ignoreParseMessage(conf: ConfigRef; info: TLineInfo; msg: TMsgKind;
+                        arg: string) {.gcsafe.} =
+  discard
+
+proc collectTagsForString*(conf: ConfigRef, cache: IdentCache, file, content: string,
     includePrivate = false): seq[Tag] =
+  ## Parse Nim source held in memory and collect its tags.
   try:
-    let ast = parseNimFile(conf, cache, file)
+    let ast = parseString(content, cache, conf, file, 0, ignoreParseMessage)
     if ast.isNil:
       return
     collectTagsFromAst(ast, file, result, includePrivate)
-  except CatchableError:
+  except ValueError, IOError, OSError:
     discard
+
+proc collectSyntaxDiagnostics*(conf: ConfigRef, cache: IdentCache, file,
+    content: string): seq[SyntaxDiagnostic] =
+  ## Parse Nim source in memory and return syntax errors reported by the parser.
+  var diags: seq[SyntaxDiagnostic] = @[]
+  let handler: ErrorHandler = proc (conf: ConfigRef; info: TLineInfo;
+                                    msg: TMsgKind; arg: string) =
+    if msg in errMin..errMax:
+      let text = if arg.len > 0: arg else: $msg
+      diags.add SyntaxDiagnostic(
+        message: "Syntax error: " & text,
+        line: max(0, int(info.line) - 1),
+        col: max(0, int(info.col))
+      )
+  try:
+    discard parseString(content, cache, conf, file, 0, handler)
+  except ValueError, IOError, OSError:
+    diags.add SyntaxDiagnostic(
+      message: "Syntax error: " & getCurrentExceptionMsg(),
+      line: 0,
+      col: 0
+    )
+  result = diags
+
+proc collectTagsForFile*(conf: ConfigRef, cache: IdentCache, file: string,
+    includePrivate = false): seq[Tag] =
+  var content: string
+  try:
+    content = readFile(file)
+  except IOError, OSError:
+    return
+  result = collectTagsForString(conf, cache, file, content, includePrivate)
 
 proc moduleNameFromPath(path: string): string =
   ## Derive the Nim module name from a file path by taking the last
@@ -324,16 +406,25 @@ proc isExcludedPath(path: string, excludes: openArray[string]): bool =
   ## Returns true if `path` should be excluded based on the
   ## user-provided exclude patterns.
   ##
-  ## We keep the semantics intentionally simple and ctags-like:
-  ## any pattern that appears as a substring of the normalized
-  ## (DirSep -> '/') path will exclude the file.
+  ## Patterns match path components (directory names or file names),
+  ## optionally without the `.nim` extension, or a path suffix when the
+  ## pattern itself contains a `/`.
   var normalized = path.replace(DirSep, '/')
+  let parts = normalized.split('/')
   for pat in excludes:
     if pat.len == 0:
       continue
-    let normPat = pat.replace(DirSep, '/')
-    if normalized.contains(normPat):
-      return true
+    let normPat = pat.replace(DirSep, '/').strip(chars = {'/'})
+    if normPat.len == 0:
+      continue
+    if normPat.contains('/'):
+      if normalized == normPat or normalized.endsWith("/" & normPat) or
+          normalized.startsWith(normPat & "/") or normalized.contains("/" & normPat & "/"):
+        return true
+      continue
+    for part in parts:
+      if part == normPat or part == normPat & ".nim":
+        return true
 
 proc sanitizeTagFieldValue(s: string): string =
   ## Normalize a tag field value so that it does not contain any
@@ -349,9 +440,12 @@ proc sanitizeTagFieldValue(s: string): string =
       result.add ch
       lastWasSpace = (ch == ' ')
 
-proc collectTagsStandalone(file: string, includePrivate: bool, projectDir: string): seq[Tag] {.gcsafe.} =
-  ## Parse a single file in a standalone context so it can run in parallel.
+proc collectTagsBatch(files: seq[string], includePrivate: bool,
+                      projectDir: string): seq[Tag] {.gcsafe.} =
+  ## Parse a batch of files in a standalone context so it can run in parallel.
   {.gcsafe.}:
+    if files.len == 0:
+      return
     var conf = newConfigRef()
     conf.errorMax = high(int)
     conf.projectPath = AbsoluteDir(projectDir)
@@ -360,7 +454,8 @@ proc collectTagsStandalone(file: string, includePrivate: bool, projectDir: strin
     when declared(warnInconsistentSpacing):
       conf.setNote(warnInconsistentSpacing, false)
     var cache = newIdentCache()
-    result = collectTagsForFile(conf, cache, file, includePrivate)
+    for file in files:
+      result.add collectTagsForFile(conf, cache, file, includePrivate)
 
 proc generateCtagsForDir*(
     roots: openArray[string],
@@ -390,7 +485,7 @@ proc generateCtagsForDir*(
   let effectiveBaseDir = if baseDir.len == 0: getCurrentDir() else: baseDir
 
   var tags: seq[Tag] = @[]
-  var tasks: seq[FlowVar[seq[Tag]]] = @[]
+  var filesToParse: seq[string] = @[]
 
   for root in roots:
     let absRoot = absolutePath(root)
@@ -412,7 +507,7 @@ proc generateCtagsForDir*(
         let moduleName = moduleNameFromPath(path)
         addTag(tags, path, 1, moduleName, tkModule)
         if not modulesOnly:
-          tasks.add spawn collectTagsStandalone(path, includePrivate, projectDir)
+          filesToParse.add path
     elif fileExists(absRoot):
       # Allow roots to be explicit Nim files in addition to
       # directories; in that case, process just the file itself.
@@ -431,7 +526,16 @@ proc generateCtagsForDir*(
       let moduleName = moduleNameFromPath(absRoot)
       addTag(tags, absRoot, 1, moduleName, tkModule)
       if not modulesOnly:
-        tasks.add spawn collectTagsStandalone(absRoot, includePrivate, projectDir)
+        filesToParse.add absRoot
+
+  const batchSize = 32
+  var tasks: seq[FlowVar[seq[Tag]]] = @[]
+  var startIdx = 0
+  while startIdx < filesToParse.len:
+    let stopIdx = min(startIdx + batchSize, filesToParse.len)
+    let batch = filesToParse[startIdx ..< stopIdx]
+    tasks.add spawn collectTagsBatch(batch, includePrivate, projectDir)
+    startIdx = stopIdx
 
   for t in tasks:
     tags.add(^t)
@@ -478,37 +582,51 @@ proc `$`*(tags: seq[Tag]): string =
     line.add "language:Nim\n"
     result.add line
 
+var nimSettingSeqCache = initTable[string, seq[string]]()
+var nimSettingCache = initTable[string, string]()
+
+proc findNimExe(): string =
+  result = findExe("nim")
+  if result.len == 0:
+    result = "nim"
+
 proc queryNimSettingSeq(setting: string): seq[string] =
   ## Invoke the Nim compiler to query a setting sequence such as
   ## `searchPaths` or `nimblePaths`, returning the list of paths.
+  if nimSettingSeqCache.hasKey(setting):
+    return nimSettingSeqCache[setting]
   let evalCode =
     "import std/compilesettings; for x in querySettingSeq(" &
       setting & "): echo x"
   try:
-    let output = execProcess("nim",
+    let output = execProcess(findNimExe(),
                              args = ["--verbosity:0", "--warnings:off", "--hints:off", "--eval:" & evalCode],
                              options = {poStdErrToStdOut, poUsePath})
     for line in output.splitLines:
       let trimmed = line.strip()
       if trimmed.len > 0:
         result.add trimmed
-  except CatchableError:
+  except OSError:
     # If Nim is not available or the query fails, just return an
     # empty list and continue without the extra paths.
     discard
+  nimSettingSeqCache[setting] = result
 
 proc queryNimSetting(setting: string): string =
   ## Invoke the Nim compiler to query a single-value setting such as
   ## `libpath`, returning the value as a string.
+  if nimSettingCache.hasKey(setting):
+    return nimSettingCache[setting]
   let evalCode =
     "import std/compilesettings; echo querySetting(" & setting & ")"
   try:
-    let output = execProcess("nim",
+    let output = execProcess(findNimExe(),
                              args = ["--verbosity:0", "--warnings:off", "--hints:off", "--eval:" & evalCode],
                              options = {poStdErrToStdOut, poUsePath})
     result = output.strip()
-  except CatchableError:
+  except OSError:
     discard
+  nimSettingCache[setting] = result
 
 proc addRootIfDir(roots: var seq[string], path: string) =
   ## Add `path` to `roots` if it is a directory and not already
@@ -576,30 +694,47 @@ proc isStdlibPath*(path: string): bool =
 
 proc parseNimbleRequires*(nimblePath: string): seq[string] =
   ## Parse a `.nimble` file and extract the package names from
-  ## `requires` statements.
+  ## `requires` statements, including multi-line `requires(...)` blocks.
   if not fileExists(nimblePath):
     return
+  var inRequires = false
+  var parenDepth = 0
   for line in readFile(nimblePath).splitLines:
     let trimmed = line.strip()
-    if not trimmed.startsWith("requires"):
-      continue
-    var i = 8  # skip "requires"
+    if not inRequires:
+      if trimmed.len < 8 or not trimmed.startsWith("requires"):
+        continue
+      if trimmed.len > 8 and trimmed[8] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+        continue
+      inRequires = true
+      parenDepth = 0
+    var i = if trimmed.startsWith("requires"): 8 else: 0
     while i < trimmed.len:
-      while i < trimmed.len and trimmed[i] != '"':
-        inc i
-      if i >= trimmed.len:
+      let ch = trimmed[i]
+      if ch == '#':
         break
-      inc i  # skip opening quote
-      let start = i
-      while i < trimmed.len and trimmed[i] != '"':
+      elif ch == '"':
         inc i
-      if i >= trimmed.len:
-        break
-      let depSpec = trimmed[start..<i]
-      let depName = depSpec.split({' ', '\t'})[0]
-      if depName.len > 0:
-        result.add(depName)
-      inc i  # skip closing quote
+        let start = i
+        while i < trimmed.len and trimmed[i] != '"':
+          inc i
+        if i >= trimmed.len:
+          break
+        let depSpec = trimmed[start..<i]
+        let depName = depSpec.strip().split({' ', '\t'})[0]
+        if depName.len > 0:
+          result.add(depName)
+        inc i
+      elif ch == '(':
+        inc parenDepth
+        inc i
+      elif ch == ')':
+        if parenDepth > 0: dec parenDepth
+        inc i
+      else:
+        inc i
+    if parenDepth == 0:
+      inRequires = false
 
 proc extractPkgNameFromDir(dirName: string): string =
   ## Extract the package name from a nimble install directory like

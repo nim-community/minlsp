@@ -316,7 +316,7 @@ block get_hover_returns_all_overloads_at_call_site:
 
 cleanupTempFiles()
 
-block find_definition_returns_exact_definition_on_definition_line:
+block find_definition_returns_all_matching_definitions:
   let testFile = createTempTestFile("proc foo(x: int): int =\n  x + 1\n\nproc foo(x: string): string =\n  x & \"!\"\n")
   let lsp = initMinLSP()
   discard lsp.generateCtagsForFile(testFile)
@@ -324,12 +324,14 @@ block find_definition_returns_exact_definition_on_definition_line:
   lsp.updateFile("file://" & testFile, content)
 
   let def1 = lsp.findDefinition("file://" & testFile, 0, 6)
-  doAssert def1.len == 1
+  doAssert def1.len == 2
   doAssert def1[0].range.startPos.line == 0
+  doAssert def1[1].range.startPos.line == 3
 
   let def2 = lsp.findDefinition("file://" & testFile, 3, 6)
-  doAssert def2.len == 1
-  doAssert def2[0].range.startPos.line == 3
+  doAssert def2.len == 2
+  doAssert def2[0].range.startPos.line == 0
+  doAssert def2[1].range.startPos.line == 3
 
 cleanupTempFiles()
 
@@ -567,5 +569,110 @@ block get_diagnostics_returns_empty_for_valid_file:
 
   let diags = lsp.getDiagnostics("file://" & testFile)
   doAssert diags.len == 0
+
+block definition_normalizes_nim_identifier_styles:
+  let testFile = createTempTestFile("proc fooBar*() = discard\nproc call() = foo_bar()\n")
+  let lsp = initMinLSP()
+  lsp.updateFile("file://" & testFile, readFile(testFile), immediate = true)
+
+  let defs = lsp.findDefinition("file://" & testFile, 1, 16)
+  doAssert defs.len == 1
+  doAssert defs[0].range.startPos.line == 0
+  doAssert defs[0].range.startPos.character == 5
+
+cleanupTempFiles()
+
+block update_file_uses_in_memory_content:
+  let testFile = createTempTestFile("proc oldName() = discard\n")
+  let lsp = initMinLSP()
+  let newContent = "proc freshName() = discard\nproc use() = freshName()\n"
+  lsp.updateFile("file://" & testFile, newContent, immediate = true)
+
+  let defs = lsp.findDefinition("file://" & testFile, 1, 20)
+  doAssert defs.len == 1
+  doAssert defs[0].range.startPos.line == 0
+  doAssert not lsp.getHover("file://" & testFile, 1, 3).isSome
+
+cleanupTempFiles()
+
+block remove_file_invalidates_tag_index:
+  let testFile = createTempTestFile("proc removable() = discard\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+  doAssert lsp.getHover(uri, 0, 8).isSome
+  lsp.removeFile(uri)
+  doAssert not lsp.getHover(uri, 0, 8).isSome
+  doAssert lsp.findDefinition(uri, 0, 8).len == 0
+
+cleanupTempFiles()
+
+block references_respect_include_declaration:
+  let testFile = createTempTestFile("proc greet() = discard\nproc main() = greet()\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+
+  let withDecl = lsp.getReferences(uri, 0, 7, true)
+  let withoutDecl = lsp.getReferences(uri, 0, 7, false)
+  doAssert withDecl.len == 2
+  doAssert withoutDecl.len == 1
+  doAssert withoutDecl[0].range.startPos.line == 1
+
+cleanupTempFiles()
+
+block signature_help_tracks_arguments_and_multiline_calls:
+  let testFile = createTempTestFile(
+    "proc greet(name: string, count: int): string =\n" &
+    "  name\n\n" &
+    "proc main() =\n" &
+    "  greet(\n" &
+    "    \"hi\",\n" &
+    "    2\n" &
+    "  )\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+
+  let sigOpt = lsp.getSignatureHelp(uri, 6, 5)
+  doAssert sigOpt.isSome
+  let sig = sigOpt.get()
+  doAssert sig.signatures.len == 1
+  doAssert sig.activeParameter == 1
+  doAssert sig.signatures[0].parameters.len == 2
+
+cleanupTempFiles()
+
+block diagnostics_report_syntax_errors:
+  let testFile = createTempTestFile("proc broken( =\n  discard\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+  doAssert lsp.getDiagnostics(uri).len > 0
+
+  lsp.updateFile(uri, "proc valid() = discard\n", immediate = true)
+  doAssert lsp.getDiagnostics(uri).len == 0
+
+cleanupTempFiles()
+
+block definition_supports_iterator_and_converter:
+  let testFile = createTempTestFile(
+    "iterator countTo(n: int): int =\n  yield n\n\n" &
+    "converter toString(x: int): string =\n  $x\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+
+  doAssert lsp.findDefinition(uri, 0, 10).len == 1
+  doAssert lsp.findDefinition(uri, 3, 11).len == 1
+
+cleanupTempFiles()
+
+block workspace_symbols_empty_query_returns_results:
+  let testFile = testdataDir / "simple_project" / "src" / "utils.nim"
+  let lsp = initMinLSP()
+  discard lsp.generateCtagsForFile(testFile)
+  let symbols = lsp.getWorkspaceSymbols("")
+  doAssert symbols.len > 0
 
 # Tests pass silently - only output on failure

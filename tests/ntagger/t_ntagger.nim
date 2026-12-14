@@ -3,6 +3,7 @@ discard """
 """
 
 import std/[os, strutils, options]
+import minlsp
 import minlsp/ntagger
 import minlsp/logger
 import compiler/[options, idents]
@@ -553,5 +554,43 @@ block discover_scan_roots_3_scopes:
 
   removeDir(testDir)
   removeDir(fakeNimbleDir)
+
+block collect_tags_for_multiple_identifiers_and_columns:
+  let testFile = createTempTestFile("var first*, second*: int\n")
+  let lsp = initMinLSP()
+  let tags = lsp.generateCtagsForFile(testFile)
+  var foundFirst = false
+  var foundSecond = false
+  for tag in tags:
+    if tag.name == "first":
+      foundFirst = true
+      doAssert tag.col == 4
+    if tag.name == "second":
+      foundSecond = true
+      doAssert tag.col == 12
+  doAssert foundFirst
+  doAssert foundSecond
+  cleanupTempFiles()
+
+block exclude_patterns_match_components_not_substrings:
+  let testDir = getTempDir() / "minlsp_exclude_test"
+  createDir(testDir)
+  writeFile(testDir / "mytests.nim", "proc keepMe*() = discard\n")
+  let tags = generateCtagsForDir([testDir], excludes = ["tests"], includePrivate = true)
+  var foundKeepMe = false
+  for tag in tags:
+    if tag.name == "keepMe":
+      foundKeepMe = true
+  doAssert foundKeepMe
+  removeDir(testDir)
+
+block parse_nimble_requires_handles_multiline_blocks:
+  let testDir = getTempDir() / "minlsp_nimble_multiline"
+  createDir(testDir)
+  let nimbleFile = testDir / "testproject.nimble"
+  writeFile(nimbleFile, "requires(\n  \"jsony >= 1.0\",\n  \"httpx\"\n)\n")
+  let deps = parseNimbleRequires(nimbleFile)
+  doAssert deps == @["jsony", "httpx"], "got: " & $deps
+  removeDir(testDir)
 
 # Tests pass silently

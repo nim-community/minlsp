@@ -1,6 +1,6 @@
-import std/[asyncdispatch, asyncfile, json, options, os, osproc, sets, streams, strformat, strutils, tables, terminal, times]
+import std/[algorithm, asyncdispatch, asyncfile, json, options, os, osproc, sets, strformat, strutils, tables, times]
 import minlsp/[ntagger, logger]
-import compiler/[ast, syntaxes, options, pathutils, idents, msgs]
+import compiler/[options, idents]
 import minlsp/baseprotocol
 
 # Types
@@ -12,10 +12,15 @@ type
     rootPath*: string
     initialized*: bool
     shutdownRequested*: bool
+    shutdownReceived: bool
+    exitRequested: bool
+    projectScanned: bool
+    formatTempCounter: int
     conf: ConfigRef
     cache: IdentCache
     tagIndex: Table[string, seq[Tag]]   # maps tag.name -> all tags with that name
     depFiles: HashSet[string]           # tracks files indexed from nimble deps
+    externalFiles: HashSet[string]      # tracks stdlib/dependency files excluded from workspace edits
     nimbleFile: string                  # path to project .nimble file
     nimbleMtime: Time                   # last known mtime of .nimble file
 
@@ -126,6 +131,9 @@ type
     activeSignature*: int
     activeParameter*: int
 
+const definitionKinds = {tkProc, tkFunc, tkMethod, tkIterator, tkConverter,
+                         tkMacro, tkTemplate, tkType, tkVar, tkLet, tkConst, tkModule}
+
 # Helper functions
 # MinLSP implementation
 proc initMinLSP*(): MinLSP =
@@ -138,10 +146,15 @@ proc initMinLSP*(): MinLSP =
     rootPath: "",
     initialized: false,
     shutdownRequested: false,
+    shutdownReceived: false,
+    exitRequested: false,
+    projectScanned: false,
+    formatTempCounter: 0,
     conf: conf,
     cache: newIdentCache(),
     tagIndex: initTable[string, seq[Tag]](),
     depFiles: initHashSet[string](),
+    externalFiles: initHashSet[string](),
     nimbleFile: "",
     nimbleMtime: initTime(0, 0)
   )
@@ -155,15 +168,53 @@ proc rebuildTagIndex(lsp: MinLSP) =
         lsp.tagIndex[normName] = @[]
       lsp.tagIndex[normName].add(tag)
 
+proc removeFileTagsFromIndex(lsp: MinLSP, filePath: string) =
+  ## Remove one file's tags from the name index without rebuilding the
+  ## entire index for every edit.
+  let oldTags = lsp.ctagsCache.getOrDefault(filePath)
+  if oldTags.len == 0:
+    return
+  for old in oldTags:
+    let key = old.normName
+    if lsp.tagIndex.hasKey(key):
+      var remaining: seq[Tag] = @[]
+      for candidate in lsp.tagIndex[key]:
+        if candidate.file != old.file or candidate.line != old.line or
+            candidate.col != old.col or candidate.kind != old.kind or
+            candidate.name != old.name:
+          remaining.add candidate
+      if remaining.len == 0:
+        lsp.tagIndex.del(key)
+      else:
+        lsp.tagIndex[key] = remaining
+
+proc setFileTags(lsp: MinLSP, filePath: string, tags: seq[Tag]) =
+  lsp.removeFileTagsFromIndex(filePath)
+  lsp.ctagsCache[filePath] = tags
+  for tag in tags:
+    let normName = tag.normName
+    if not lsp.tagIndex.hasKey(normName):
+      lsp.tagIndex[normName] = @[]
+    lsp.tagIndex[normName].add(tag)
+
 proc ensureUpToDate(lsp: MinLSP)
+proc scanProjectAsync*(lsp: MinLSP)
+
+proc generateCtagsForContent*(lsp: MinLSP, filePath, content: string): seq[Tag] =
+  try:
+    result = collectTagsForString(lsp.conf, lsp.cache, filePath, content, includePrivate = true)
+    lsp.setFileTags(filePath, result)
+    debugLog("Generated ", $result.len, " tags for ", filePath)
+  except ValueError, IOError, OSError:
+    errorLog("Failed to generate ctags for ", filePath, ": ", getCurrentExceptionMsg())
+    result = @[]
 
 proc generateCtagsForFile*(lsp: MinLSP, filePath: string): seq[Tag] =
   try:
     result = collectTagsForFile(lsp.conf, lsp.cache, filePath, includePrivate = true)
-    lsp.ctagsCache[filePath] = result
-    lsp.rebuildTagIndex()
-    infoLog("Generated ", $result.len, " tags for ", filePath)
-  except:
+    lsp.setFileTags(filePath, result)
+    debugLog("Generated ", $result.len, " tags for ", filePath)
+  except ValueError, IOError, OSError:
     errorLog("Failed to generate ctags for ", filePath, ": ", getCurrentExceptionMsg())
     result = @[]
 
@@ -183,9 +234,9 @@ proc extractLine(content: string, line: int): string =
 
 proc extractWordAtPosition(content: string, line, character: int): tuple[word: string, lineStart, colStart, lineEnd, colEnd: int] =
   let currentLine = extractLine(content, line)
-  if currentLine.len == 0 and (line > 0 or content.len == 0):
+  if currentLine.len == 0:
     return ("", 0, 0, 0, 0)
-  if character >= currentLine.len:
+  if character < 0 or character > currentLine.len:
     return ("", 0, 0, 0, 0)
   var start = character
   var wordEnd = character
@@ -201,81 +252,114 @@ proc extractWordAtPosition(content: string, line, character: int): tuple[word: s
   result.lineEnd = line
   result.colEnd = wordEnd
 
+proc tagRange(tag: Tag): Range =
+  let line = max(0, tag.line - 1)
+  let startCol = max(0, tag.col)
+  let endCol = startCol + max(tag.name.len, 1)
+  result = Range(
+    startPos: Position(line: line, character: startCol),
+    endPos: Position(line: line, character: endCol)
+  )
+
 proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): seq[Location] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
   let content = lsp.openFiles.getOrDefault(filePath, "")
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
-  stderr.writeLine("[minlsp] findDefinition word='" & word & "' at " & filePath & ":" & $(line+1) & ":" & $character)
   if word.len == 0:
-    stderr.writeLine("[minlsp]   -> empty word, returning none")
     return @[]
 
-  let defKinds = {tkProc, tkFunc, tkMethod, tkMacro, tkTemplate, tkType, tkVar, tkLet, tkConst}
-  let candidates = lsp.tagIndex.getOrDefault(word)
+  let normWord = nimIdentNormalize(word)
+  let candidates = lsp.tagIndex.getOrDefault(normWord)
   if candidates.len == 0:
-    stderr.writeLine("[minlsp]   -> no tagIndex entries for '" & word & "'")
+    debugLog("findDefinition: no tagIndex entries for '", word, "'")
     return @[]
 
   # Return all definition candidates with matching name.
   # Without semantic analysis we cannot disambiguate overloads at call sites,
-  # so the client (or user) can pick from the list.
+  # so the client (or user) can pick from the list. Prefer candidates in the
+  # current file while preserving relative order.
+  var sameFile: seq[Tag] = @[]
+  var otherFiles: seq[Tag] = @[]
   for tag in candidates:
-    if tag.kind notin defKinds:
+    if tag.kind notin definitionKinds:
       continue
-    result.add(Location(
-      uri: pathToUri(tag.file),
-      range: Range(
-        startPos: Position(line: tag.line - 1, character: 0),
-        endPos: Position(line: tag.line - 1, character: word.len)
-      )
-    ))
-  stderr.writeLine("[minlsp]   -> returning " & $result.len & "/" & $candidates.len & " locations for '" & word & "'")
+    if tag.file == filePath:
+      sameFile.add tag
+    else:
+      otherFiles.add tag
+  for tag in sameFile & otherFiles:
+    result.add(Location(uri: pathToUri(tag.file), range: tagRange(tag)))
+  debugLog("findDefinition: ", $result.len, "/", $candidates.len,
+           " locations for '", word, "'")
 
 proc tagToCompletionKind(k: TagKind): CompletionItemKind =
   case k
-  of tkProc, tkFunc: CompletionItemKind.Function
+  of tkProc, tkFunc, tkIterator, tkConverter, tkMacro: CompletionItemKind.Function
   of tkMethod: CompletionItemKind.Method
   of tkType: CompletionItemKind.Class
   of tkVar: CompletionItemKind.Variable
   of tkLet, tkConst: CompletionItemKind.Value
-  of tkMacro: CompletionItemKind.Function
   of tkTemplate: CompletionItemKind.Snippet
-  else: CompletionItemKind.Text
+  of tkModule: CompletionItemKind.Module
 
-proc maybeAddCompletion(word: string, tag: Tag, seen: var HashSet[string], results: var seq[CompletionItem], maxResults: int): bool =
-  if tag.name.startsWith(word) and not seen.contains(tag.name):
-    seen.incl(tag.name)
-    results.add(CompletionItem(
-      label: tag.name,
-      kind: tagToCompletionKind(tag.kind),
-      detail: tag.signature,
-      documentation: ""
-    ))
-    return results.len >= maxResults
-  return false
+proc tagToSymbolKind(k: TagKind): SymbolKind =
+  case k
+  of tkModule: SymbolKind.Module
+  of tkProc, tkFunc, tkIterator, tkConverter: SymbolKind.Function
+  of tkMethod: SymbolKind.Method
+  of tkType: SymbolKind.Class
+  of tkVar: SymbolKind.Variable
+  of tkLet, tkConst: SymbolKind.Constant
+  of tkMacro, tkTemplate: SymbolKind.Function
+
+type RankedCompletion = tuple[item: CompletionItem, isLocal: bool]
 
 proc getCompletions*(lsp: MinLSP, fileUri: string, line: int, character: int): seq[CompletionItem] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
   let content = lsp.openFiles.getOrDefault(filePath, "")
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
+  let normWord = nimIdentNormalize(word)
 
   const maxResults = 100
   var seen = initHashSet[string]()
-  result = newSeqOfCap[CompletionItem](maxResults)
+  var ranked: seq[RankedCompletion] = @[]
 
-  if lsp.ctagsCache.hasKey(filePath):
-    for tag in lsp.ctagsCache[filePath]:
-      if maybeAddCompletion(word, tag, seen, result, maxResults):
-        return
+  for pass in 0..1:
+    let wantLocal = pass == 0
+    for file, tags in lsp.ctagsCache:
+      let isLocal = file == filePath
+      if isLocal != wantLocal:
+        continue
+      for tag in tags:
+        if normWord.len == 0 or tag.normName.startsWith(normWord):
+          if seen.contains(tag.normName):
+            continue
+          seen.incl(tag.normName)
+          ranked.add((
+            item: CompletionItem(
+              label: tag.name,
+              kind: tagToCompletionKind(tag.kind),
+              detail: tag.signature,
+              documentation: tag.docComment.strip()
+            ),
+            isLocal: isLocal
+          ))
 
-  for file, tags in lsp.ctagsCache:
-    if file == filePath:
-      continue
-    for tag in tags:
-      if maybeAddCompletion(word, tag, seen, result, maxResults):
-        return
+  ranked.sort(proc (a, b: RankedCompletion): int =
+    if a.isLocal != b.isLocal:
+      return if a.isLocal: -1 else: 1
+    result = cmpIgnoreCase(a.item.label, b.item.label)
+    if result == 0:
+      result = cmp(a.item.label, b.item.label)
+    if result == 0:
+      result = cmp(a.item.detail, b.item.detail)
+  )
+  let limit = min(maxResults, ranked.len)
+  result = newSeqOfCap[CompletionItem](limit)
+  for i in 0 ..< limit:
+    result.add ranked[i].item
 
 proc buildHoverText(tag: Tag): string =
   let kindStr = tagKindName(tag.kind)
@@ -329,60 +413,173 @@ proc getHover*(lsp: MinLSP, fileUri: string, line: int, character: int): Option[
     contents.add(buildHoverText(tag))
   return some(Hover(contents: contents))
 
+const identChars = {'a'..'z', 'A'..'Z', '0'..'9', '_'}
+
+proc positionToOffset(content: string, line, character: int): int =
+  var currLine = 0
+  var i = 0
+  let n = content.len
+  while i < n and currLine < line:
+    if content[i] == '\n':
+      inc currLine
+    inc i
+  if currLine < line:
+    return content.len
+  let lineStart = i
+  while i < n and content[i] != '\n':
+    inc i
+  var lineEnd = i
+  if lineEnd > lineStart and content[lineEnd - 1] == '\r':
+    dec lineEnd
+  let col = min(max(0, character), lineEnd - lineStart)
+  result = lineStart + col
+
+proc findOpenParenBefore(content: string, cursorOffset: int): int =
+  var pos = cursorOffset
+  if pos >= content.len or content[pos] != '(':
+    pos = min(cursorOffset - 1, content.len - 1)
+  var depth = 0
+  while pos >= 0:
+    let c = content[pos]
+    if c == ')':
+      inc depth
+    elif c == '(':
+      if depth == 0:
+        return pos
+      dec depth
+    dec pos
+  result = -1
+
+proc calleeBeforeParen(content: string, openParen: int): string =
+  var pos = openParen - 1
+  while pos >= 0 and content[pos] in {' ', '\t', '\r', '\n'}:
+    dec pos
+  let endPos = pos
+  while pos >= 0 and content[pos] in identChars:
+    dec pos
+  if pos >= endPos:
+    return ""
+  result = content[pos + 1 .. endPos]
+
+proc splitTopLevelParams(inner: string): seq[string] =
+  var depth = 0
+  var quote = '\0'
+  var start = 0
+  var i = 0
+  while i < inner.len:
+    let c = inner[i]
+    if quote != '\0':
+      if c == '\\' and i + 1 < inner.len:
+        inc i
+      elif c == quote:
+        quote = '\0'
+    else:
+      case c
+      of '"', '\'':
+        quote = c
+      of '(', '[', '{':
+        inc depth
+      of ')', ']', '}':
+        if depth > 0: dec depth
+      of ',':
+        if depth == 0:
+          let p = inner[start ..< i].strip()
+          if p.len > 0:
+            result.add p
+          start = i + 1
+      else:
+        discard
+    inc i
+  let lastParam = inner[start .. ^1].strip()
+  if lastParam.len > 0:
+    result.add lastParam
+
+proc extractSignatureParams(signature: string): seq[ParameterInformation] =
+  var start = 0
+  if signature.startsWith("["):
+    var depth = 0
+    var i = 0
+    while i < signature.len:
+      if signature[i] == '[':
+        inc depth
+      elif signature[i] == ']':
+        dec depth
+        if depth == 0:
+          start = i + 1
+          break
+      inc i
+  while start < signature.len and signature[start] in {' ', '\t'}:
+    inc start
+  if start >= signature.len or signature[start] != '(':
+    return
+  var depth = 0
+  var endIdx = -1
+  var i = start
+  while i < signature.len:
+    if signature[i] == '(':
+      inc depth
+    elif signature[i] == ')':
+      dec depth
+      if depth == 0:
+        endIdx = i
+        break
+    inc i
+  if endIdx <= start:
+    return
+  let inner = signature[start + 1 ..< endIdx]
+  for p in splitTopLevelParams(inner):
+    result.add(ParameterInformation(label: p, documentation: ""))
+
+proc activeParameterIndex(content: string, openParen, cursorOffset: int): int =
+  let scanEnd = min(max(cursorOffset, openParen + 1), content.len)
+  var depth = 0
+  var quote = '\0'
+  var i = openParen + 1
+  while i < scanEnd:
+    let c = content[i]
+    if quote != '\0':
+      if c == '\\' and i + 1 < scanEnd:
+        inc i
+      elif c == quote:
+        quote = '\0'
+    else:
+      case c
+      of '"', '\'':
+        quote = c
+      of '(', '[', '{':
+        inc depth
+      of ')', ']', '}':
+        if depth > 0: dec depth
+      of ',':
+        if depth == 0:
+          inc result
+      else:
+        discard
+    inc i
+
 proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int): Option[SignatureHelp] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
   let content = lsp.openFiles.getOrDefault(filePath, "")
-  let currentLine = extractLine(content, line)
-  if currentLine.len == 0 and (line > 0 or content.len == 0):
+  if content.len == 0:
     return none(SignatureHelp)
-  # Find the word before the opening paren at or before character
-  var pos = min(character, currentLine.len - 1)
-  if pos < 0: return none(SignatureHelp)
-  # Skip whitespace backward
-  while pos >= 0 and currentLine[pos] in {' ', '\t'}:
-    dec(pos)
-  # Skip closing parens to handle nested calls
-  var parenDepth = 0
-  while pos >= 0:
-    let c = currentLine[pos]
-    if c == ')':
-      inc(parenDepth)
-    elif c == '(':
-      if parenDepth > 0:
-        dec(parenDepth)
-      else:
-        break
-    elif parenDepth == 0 and c notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
-      break
-    dec(pos)
-  if pos < 0:
+
+  let cursorOffset = positionToOffset(content, line, character)
+  let openParen = findOpenParenBefore(content, cursorOffset)
+  if openParen < 0:
     return none(SignatureHelp)
-  # If we stopped at an opening paren, step back before it
-  if currentLine[pos] == '(':
-    dec(pos)
-  while pos >= 0 and currentLine[pos] in {' ', '\t'}:
-    dec(pos)
-  if pos < 0:
+  let word = calleeBeforeParen(content, openParen)
+  if word.len == 0:
     return none(SignatureHelp)
-  var start = pos
-  while start >= 0 and currentLine[start] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
-    dec(start)
-  inc(start)
-  if start > pos:
-    return none(SignatureHelp)
-  let word = currentLine[start..pos]
 
   let sigKinds = {tkProc, tkFunc, tkMethod, tkMacro, tkTemplate, tkConverter, tkIterator}
-  var matches: seq[Tag] = @[]
-
   let normWord = nimIdentNormalize(word)
   let candidates = lsp.tagIndex.getOrDefault(normWord)
+  var matches: seq[Tag] = @[]
   for tag in candidates:
     if tag.kind notin sigKinds:
       continue
     matches.add(tag)
-
   if matches.len == 0:
     return none(SignatureHelp)
 
@@ -396,6 +593,7 @@ proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int):
       uniqueMatches.add(tag)
   matches = uniqueMatches
 
+  let activeParam = activeParameterIndex(content, openParen, cursorOffset)
   var signatures: seq[SignatureInformation] = @[]
   for tag in matches:
     var label = tag.name
@@ -403,59 +601,61 @@ proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int):
       label = tag.name & tag.signature
     else:
       label = tagKindName(tag.kind) & " " & tag.name & "()"
-    var params: seq[ParameterInformation] = @[]
-    # Simple parameter extraction from signature like (a: int, b: string)
-    if tag.signature.len > 2 and tag.signature.startsWith("(") and tag.signature.endsWith(")"):
-      let inner = tag.signature[1..^2]
-      for raw in inner.split(","):
-        let p = raw.strip()
-        if p.len > 0:
-          params.add(ParameterInformation(label: p, documentation: ""))
     signatures.add(SignatureInformation(
       label: label,
       documentation: tag.docComment,
-      parameters: params
+      parameters: extractSignatureParams(tag.signature)
     ))
 
+  let clampedParam =
+    if signatures.len > 0 and signatures[0].parameters.len > 0:
+      min(activeParam, signatures[0].parameters.len - 1)
+    else:
+      0
   return some(SignatureHelp(
     signatures: signatures,
     activeSignature: 0,
-    activeParameter: 0
+    activeParameter: clampedParam
   ))
 
-proc scanWordOccurrences(text, word: string): seq[tuple[line, col: int]] =
-  var pos = 0
+type WordOccurrence = tuple[line, col, length: int]
+
+proc scanWordOccurrences(text, normWord: string): seq[WordOccurrence] =
+  var i = 0
   var line = 0
   var lineStart = 0
-  while true:
-    let idx = text.find(word, pos)
-    if idx == -1:
-      break
-    for i in pos ..< idx:
+  while i < text.len:
+    if text[i] in identChars:
+      let start = i
+      while i < text.len and text[i] in identChars:
+        inc i
+      let token = text[start ..< i]
+      if nimIdentNormalize(token) == normWord:
+        result.add((line: line, col: start - lineStart, length: i - start))
+    else:
       if text[i] == '\n':
         inc line
         lineStart = i + 1
-    let leftOk = idx == 0 or text[idx-1] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}
-    let rightOk = idx + word.len >= text.len or text[idx + word.len] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}
-    if leftOk and rightOk:
-      result.add((line: line, col: idx - lineStart))
-    pos = idx + word.len
+      inc i
 
-proc findWordInWorkspace(lsp: MinLSP, word: string): seq[tuple[path: string, occ: tuple[line, col: int]]] =
+proc findWordInWorkspace(lsp: MinLSP, word: string): seq[tuple[path: string, occ: WordOccurrence]] =
+  let normWord = nimIdentNormalize(word)
   var processed = initHashSet[string]()
   for path in lsp.ctagsCache.keys:
     processed.incl(path)
+    if path in lsp.externalFiles and not lsp.openFiles.hasKey(path):
+      continue
     let text = try:
       if lsp.openFiles.hasKey(path): lsp.openFiles[path] else: readFile(path)
-    except CatchableError:
+    except IOError, OSError:
       continue
-    for occ in scanWordOccurrences(text, word):
+    for occ in scanWordOccurrences(text, normWord):
       result.add((path: path, occ: occ))
   for path in lsp.openFiles.keys:
     if path in processed:
       continue
     let text = lsp.openFiles[path]
-    for occ in scanWordOccurrences(text, word):
+    for occ in scanWordOccurrences(text, normWord):
       result.add((path: path, occ: occ))
 
 proc getReferences*(lsp: MinLSP, fileUri: string, line: int, character: int, includeDeclaration: bool): seq[Location] =
@@ -465,69 +665,67 @@ proc getReferences*(lsp: MinLSP, fileUri: string, line: int, character: int, inc
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   if word.len == 0:
     return
+  let normWord = nimIdentNormalize(word)
+  var declarationLines = initHashSet[string]()
+  if not includeDeclaration:
+    for tag in lsp.tagIndex.getOrDefault(normWord):
+      if tag.kind in definitionKinds:
+        declarationLines.incl(tag.file & ":" & $max(0, tag.line - 1))
   let matches = lsp.findWordInWorkspace(word)
   for m in matches:
+    if not includeDeclaration and (m.path & ":" & $m.occ.line) in declarationLines:
+      continue
     result.add(Location(
       uri: pathToUri(m.path),
       range: Range(
         startPos: Position(line: m.occ.line, character: m.occ.col),
-        endPos: Position(line: m.occ.line, character: m.occ.col + word.len)
+        endPos: Position(line: m.occ.line, character: m.occ.col + m.occ.length)
       )
     ))
 
 proc getWorkspaceSymbols*(lsp: MinLSP, query: string): seq[DocumentSymbol] =
   ensureUpToDate(lsp)
-  if query.len == 0:
-    return
   let lowerQuery = query.toLowerAscii()
+  var symbols: seq[DocumentSymbol] = @[]
   for file, tags in lsp.ctagsCache:
     for tag in tags:
-      if tag.name.toLowerAscii().contains(lowerQuery):
-        let kind = case tag.kind
-        of tkModule: SymbolKind.Module
-        of tkProc, tkFunc: SymbolKind.Function
-        of tkMethod: SymbolKind.Method
-        of tkType: SymbolKind.Class
-        of tkVar: SymbolKind.Variable
-        of tkLet: SymbolKind.Constant
-        of tkConst: SymbolKind.Constant
-        of tkMacro: SymbolKind.Function
-        of tkTemplate: SymbolKind.Function
-        else: SymbolKind.Variable
-        result.add(DocumentSymbol(
+      if query.len == 0 or tag.name.toLowerAscii().contains(lowerQuery):
+        let r = tagRange(tag)
+        symbols.add(DocumentSymbol(
           name: tag.name,
-          kind: kind,
-          range: Range(
-            startPos: Position(line: tag.line - 1, character: 0),
-            endPos: Position(line: tag.line - 1, character: 0)
-          ),
-          selectionRange: Range(
-            startPos: Position(line: tag.line - 1, character: 0),
-            endPos: Position(line: tag.line - 1, character: 0)
-          ),
+          kind: tagToSymbolKind(tag.kind),
+          range: r,
+          selectionRange: r,
           detail: tag.signature,
           uri: pathToUri(file)
         ))
+  symbols.sort(proc (a, b: DocumentSymbol): int =
+    result = cmpIgnoreCase(a.name, b.name)
+    if result == 0:
+      result = cmp(a.name, b.name)
+    if result == 0:
+      result = cmp(a.uri, b.uri)
+    if result == 0:
+      result = cmp(a.range.startPos.line, b.range.startPos.line)
+  )
+  const maxWorkspaceSymbols = 500
+  if symbols.len > maxWorkspaceSymbols:
+    symbols.setLen(maxWorkspaceSymbols)
+  result = symbols
 
 proc getDiagnostics*(lsp: MinLSP, fileUri: string): seq[tuple[message: string, line, col: int, severity: int]] =
+  ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
   if not lsp.openFiles.hasKey(filePath):
     return
   let content = lsp.openFiles[filePath]
-  # Simple syntax check: try to parse with the compiler
-  let abs = AbsoluteFile(absolutePath(filePath))
-  let idx = fileInfoIdx(lsp.conf, abs)
-  # We can't easily intercept compiler messages, but we can check for nil AST
-  # and also do a basic brace/paren balance check
-  var ast: PNode = nil
-  try:
-    ast = syntaxes.parseFile(idx, lsp.cache, lsp.conf)
-  except CatchableError:
-    discard
-  # Also run nimpretty --check if available? Too expensive.
-  # Return empty for now unless AST is nil (severe parse failure)
-  if ast.isNil:
-    result.add((message: "Syntax error: failed to parse file", line: 0, col: 0, severity: 1))
+  for diagnostic in collectSyntaxDiagnostics(lsp.conf, lsp.cache, filePath, content):
+    result.add((
+      message: diagnostic.message,
+      line: diagnostic.line,
+      col: diagnostic.col,
+      severity: 1
+    ))
 
 proc formatDocument*(lsp: MinLSP, fileUri: string): Option[string] =
   let filePath = uriToPath(fileUri)
@@ -537,59 +735,64 @@ proc formatDocument*(lsp: MinLSP, fileUri: string): Option[string] =
   if nimpretty.len == 0:
     return none(string)
   let content = lsp.openFiles[filePath]
-  # Write to temp file, run nimpretty, read back
-  let tmpFile = getTempDir() / "minlsp_format_" & $getCurrentProcessId() & ".nim"
+  inc lsp.formatTempCounter
+  let tmpFile = getTempDir() / ("minlsp_format_" & $getCurrentProcessId() &
+                                "_" & $lsp.formatTempCounter & ".nim")
+  result = none(string)
   try:
     writeFile(tmpFile, content)
     let (_, exitCode) = execCmdEx(nimpretty & " " & quoteShell(tmpFile))
     if exitCode == 0:
-      let formatted = readFile(tmpFile)
-      removeFile(tmpFile)
-      return some(formatted)
-    removeFile(tmpFile)
-  except CatchableError:
-    discard
-  return none(string)
+      result = some(readFile(tmpFile))
+  except IOError, OSError:
+    result = none(string)
+  finally:
+    if fileExists(tmpFile):
+      try:
+        removeFile(tmpFile)
+      except IOError, OSError:
+        discard
+
+proc isValidIdentifier(name: string): bool =
+  if name.len == 0:
+    return false
+  if name[0] notin {'a'..'z', 'A'..'Z', '_'}:
+    return false
+  for ch in name:
+    if ch notin identChars:
+      return false
+  result = true
 
 proc renameSymbol*(lsp: MinLSP, fileUri: string, line: int, character: int, newName: string): seq[tuple[uri: string, startLine, startCol, endLine, endCol: int]] =
+  ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
   let content = lsp.openFiles.getOrDefault(filePath, "")
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
-  if word.len == 0 or newName.len == 0:
+  if word.len == 0 or not isValidIdentifier(newName):
     return
   let matches = lsp.findWordInWorkspace(word)
   for m in matches:
-    result.add((uri: pathToUri(m.path), startLine: m.occ.line, startCol: m.occ.col, endLine: m.occ.line, endCol: m.occ.col + word.len))
+    result.add((
+      uri: pathToUri(m.path),
+      startLine: m.occ.line,
+      startCol: m.occ.col,
+      endLine: m.occ.line,
+      endCol: m.occ.col + m.occ.length
+    ))
 
 proc getDocumentSymbols*(lsp: MinLSP, fileUri: string): seq[DocumentSymbol] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  
+  if not lsp.ctagsCache.hasKey(filePath) and lsp.openFiles.hasKey(filePath):
+    discard lsp.generateCtagsForContent(filePath, lsp.openFiles[filePath])
   if lsp.ctagsCache.hasKey(filePath):
     for tag in lsp.ctagsCache[filePath]:
-      let kind = case tag.kind
-      of tkModule: SymbolKind.Module
-      of tkProc, tkFunc: SymbolKind.Function
-      of tkMethod: SymbolKind.Method
-      of tkType: SymbolKind.Class
-      of tkVar: SymbolKind.Variable
-      of tkLet: SymbolKind.Constant
-      of tkConst: SymbolKind.Constant
-      of tkMacro: SymbolKind.Function
-      of tkTemplate: SymbolKind.Function
-      else: SymbolKind.Variable
-      
+      let r = tagRange(tag)
       result.add(DocumentSymbol(
         name: tag.name,
-        kind: kind,
-        range: Range(
-          startPos: Position(line: tag.line - 1, character: 0),
-          endPos: Position(line: tag.line - 1, character: 0)
-        ),
-        selectionRange: Range(
-          startPos: Position(line: tag.line - 1, character: 0),
-          endPos: Position(line: tag.line - 1, character: 0)
-        ),
+        kind: tagToSymbolKind(tag.kind),
+        range: r,
+        selectionRange: r,
         detail: tag.signature,
         uri: fileUri
       ))
@@ -598,14 +801,15 @@ proc debouncedGenerateCtags(lsp: MinLSP, filePath: string, expectedTick: int) {.
   await sleepAsync(300)
   if lsp.pendingUpdates.getOrDefault(filePath, 0) == expectedTick:
     lsp.pendingUpdates.del(filePath)
-    discard lsp.generateCtagsForFile(filePath)
+    let content = lsp.openFiles.getOrDefault(filePath, "")
+    discard lsp.generateCtagsForContent(filePath, content)
 
 proc updateFile*(lsp: MinLSP, fileUri: string, content: string, immediate: bool = false) =
   let filePath = uriToPath(fileUri)
   lsp.openFiles[filePath] = content
   if immediate:
     lsp.pendingUpdates.del(filePath)
-    discard lsp.generateCtagsForFile(filePath)
+    discard lsp.generateCtagsForContent(filePath, content)
   else:
     let tick = lsp.pendingUpdates.getOrDefault(filePath, 0) + 1
     lsp.pendingUpdates[filePath] = tick
@@ -614,6 +818,7 @@ proc updateFile*(lsp: MinLSP, fileUri: string, content: string, immediate: bool 
 proc removeFile*(lsp: MinLSP, fileUri: string) =
   let filePath = uriToPath(fileUri)
   lsp.openFiles.del(filePath)
+  lsp.removeFileTagsFromIndex(filePath)
   lsp.ctagsCache.del(filePath)
   lsp.pendingUpdates.del(filePath)
 
@@ -625,6 +830,22 @@ var lspInstance: MinLSP
 proc initLSP() =
   lspInstance = initMinLSP()
 
+proc mergeDirectoryTags(lsp: MinLSP, tags: seq[Tag], trackDeps = false,
+                        trackExternal = false) =
+  var grouped = initTable[string, seq[Tag]]()
+  for tag in tags:
+    grouped.mgetOrPut(tag.file, @[]).add tag
+  for file, fileTags in grouped:
+    # Keep the in-memory buffer authoritative for open documents.
+    if lsp.openFiles.hasKey(file):
+      continue
+    lsp.ctagsCache[file] = fileTags
+    if trackDeps:
+      lsp.depFiles.incl(file)
+    if trackExternal:
+      lsp.externalFiles.incl(file)
+  lsp.rebuildTagIndex()
+
 proc scanDependencies(lsp: MinLSP) =
   ## Scan nimble dependencies and track them separately so they can
   ## be removed later when the `.nimble` file changes.
@@ -633,18 +854,16 @@ proc scanDependencies(lsp: MinLSP) =
   # Remove old dependency tags
   for file in lsp.depFiles:
     lsp.ctagsCache.del(file)
+    lsp.externalFiles.excl(file)
   lsp.depFiles.clear()
 
   if depRoots.len > 0:
     infoLog("Scanning dependencies...")
     let depTags = generateCtagsForDir(depRoots, excludes = ["tests"], includePrivate = false)
-    for tag in depTags:
-      if not lsp.ctagsCache.hasKey(tag.file):
-        lsp.ctagsCache[tag.file] = @[]
-      lsp.ctagsCache[tag.file].add(tag)
-      lsp.depFiles.incl(tag.file)
-    lsp.rebuildTagIndex()
+    lsp.mergeDirectoryTags(depTags, trackDeps = true, trackExternal = true)
     infoLog("Scanned dependencies, found ", $depTags.len, " tags")
+  else:
+    lsp.rebuildTagIndex()
 
 proc updateNimbleTracking(lsp: MinLSP) =
   ## Record the project's .nimble file path and mtime for change detection.
@@ -654,22 +873,41 @@ proc updateNimbleTracking(lsp: MinLSP) =
     for kind, path in walkDir(lsp.rootPath):
       if kind == pcFile and path.endsWith(".nimble"):
         lsp.nimbleFile = path
-        lsp.nimbleMtime = getFileInfo(path).lastWriteTime
+        try:
+          lsp.nimbleMtime = getFileInfo(path).lastWriteTime
+        except OSError:
+          discard
         break
 
 proc checkNimbleChanged(lsp: MinLSP) =
-  ## If the project's `.nimble` file has been modified since the last
-  ## scan, rescan dependencies.
-  if lsp.nimbleFile.len == 0 or not fileExists(lsp.nimbleFile):
+  ## If the project's `.nimble` file has been modified, created or deleted
+  ## since the last scan, rescan dependencies.
+  if lsp.rootPath.len == 0:
     return
-  let currentMtime = getFileInfo(lsp.nimbleFile).lastWriteTime
+  if lsp.nimbleFile.len == 0:
+    updateNimbleTracking(lsp)
+    if lsp.nimbleFile.len > 0:
+      scanDependencies(lsp)
+    return
+  if not fileExists(lsp.nimbleFile):
+    lsp.nimbleFile = ""
+    lsp.nimbleMtime = initTime(0, 0)
+    scanDependencies(lsp)
+    return
+  let currentMtime =
+    try:
+      getFileInfo(lsp.nimbleFile).lastWriteTime
+    except OSError:
+      return
   if currentMtime != lsp.nimbleMtime:
     lsp.nimbleMtime = currentMtime
     scanDependencies(lsp)
 
 proc ensureUpToDate(lsp: MinLSP) =
-  ## Check for external changes (e.g. `.nimble` file edited) before
-  ## serving a lookup request.
+  ## Check for an unfinished initial scan and external changes (e.g.
+  ## `.nimble` file edited) before serving a lookup request.
+  if lsp.rootPath.len > 0 and not lsp.projectScanned:
+    scanProjectAsync(lsp)
   checkNimbleChanged(lsp)
 
 proc scanProjectAsync*(lsp: MinLSP) =
@@ -678,36 +916,32 @@ proc scanProjectAsync*(lsp: MinLSP) =
 
     if projectRoots.len > 0:
       infoLog("Scanning project...")
-      let tags = generateCtagsForDir(projectRoots, excludes = ["tests"], includePrivate = false)
-      for tag in tags:
-        if not lsp.ctagsCache.hasKey(tag.file):
-          lsp.ctagsCache[tag.file] = @[]
-        lsp.ctagsCache[tag.file].add(tag)
-      lsp.rebuildTagIndex()
+      let tags = generateCtagsForDir(projectRoots, excludes = ["tests"], includePrivate = true)
+      lsp.mergeDirectoryTags(tags)
       infoLog("Scanned project, found ", $tags.len, " tags")
 
     if stdlibRoots.len > 0:
       infoLog("Scanning standard library...")
       let stdTags = generateCtagsForDir(stdlibRoots, excludes = ["tests"], includePrivate = false)
-      for tag in stdTags:
-        if not lsp.ctagsCache.hasKey(tag.file):
-          lsp.ctagsCache[tag.file] = @[]
-        lsp.ctagsCache[tag.file].add(tag)
-      lsp.rebuildTagIndex()
+      lsp.mergeDirectoryTags(stdTags, trackExternal = true)
       infoLog("Scanned stdlib, found ", $stdTags.len, " tags")
 
     scanDependencies(lsp)
     updateNimbleTracking(lsp)
+  lsp.projectScanned = true
 
 proc handleInitialize(lsp: MinLSP, params: JsonNode): JsonNode =
   # Extract root path from initialize params
-  if params.hasKey("rootPath") and params["rootPath"].kind != JNull:
+  if params.hasKey("rootPath") and params["rootPath"].kind == JString:
     lsp.rootPath = params["rootPath"].getStr
-  elif params.hasKey("rootUri") and params["rootUri"].kind != JNull:
-    var rootUri = params["rootUri"].getStr
-    if rootUri.startsWith("file://"):
-      rootUri = rootUri[7..^1]
-    lsp.rootPath = rootUri
+  elif params.hasKey("rootUri") and params["rootUri"].kind == JString:
+    let rootUri = params["rootUri"].getStr
+    if rootUri.len > 0:
+      lsp.rootPath = uriToPath(rootUri)
+  elif params.hasKey("workspaceFolders") and params["workspaceFolders"].kind == JArray and
+      params["workspaceFolders"].len > 0 and
+      params["workspaceFolders"][0].hasKey("uri"):
+    lsp.rootPath = uriToPath(params["workspaceFolders"][0]["uri"].getStr)
   
   infoLog("Project root: ", lsp.rootPath)
   
@@ -752,6 +986,7 @@ proc handleInitialize(lsp: MinLSP, params: JsonNode): JsonNode =
 
 proc handleShutdown(lsp: MinLSP): JsonNode =
   lsp.shutdownRequested = true
+  lsp.shutdownReceived = true
   result = newJNull()
 
 proc handleTextDocumentDidOpen(lsp: MinLSP, params: JsonNode) =
@@ -765,7 +1000,7 @@ proc handleTextDocumentDidChange(lsp: MinLSP, params: JsonNode) =
   let uri = textDocument["uri"].getStr
   let contentChanges = params["contentChanges"]
   if contentChanges.len > 0:
-    let newText = contentChanges[0]["text"].getStr
+    let newText = contentChanges[^1]["text"].getStr
     lsp.updateFile(uri, newText)
 
 proc handleTextDocumentDidClose(lsp: MinLSP, params: JsonNode) =
@@ -804,10 +1039,12 @@ proc handleTextDocumentHover(lsp: MinLSP, params: JsonNode): JsonNode =
 
   if hoverOpt.isSome:
     let hover = hoverOpt.get()
-    if hover.contents.len == 1:
-      result = %*{"contents": hover.contents[0]}
-    else:
-      result = %*{"contents": hover.contents}
+    result = %*{
+      "contents": {
+        "kind": "markdown",
+        "value": hover.contents.join("\n\n")
+      }
+    }
   else:
     result = newJNull()
 
@@ -914,22 +1151,25 @@ proc handleTextDocumentRename(lsp: MinLSP, params: JsonNode): JsonNode =
   let newName = params["newName"].getStr
 
   let edits = lsp.renameSymbol(uri, line, character, newName)
-  var docEdits: seq[JsonNode] = @[]
+  if edits.len == 0:
+    return newJNull()
+  var editsByUri = initOrderedTable[string, seq[JsonNode]]()
   for e in edits:
-    docEdits.add(%*{
-      "uri": e.uri,
+    let edit = %*{
       "range": {
         "start": {"line": e.startLine, "character": e.startCol},
         "end": {"line": e.endLine, "character": e.endCol}
       },
       "newText": newName
-    })
-  result = %*{
-    "documentChanges": [%*{
-      "textDocument": {"version": nil, "uri": uri},
-      "edits": docEdits
-    }]
-  }
+    }
+    editsByUri.mgetOrPut(e.uri, @[]).add edit
+  var changes = newJObject()
+  for editUri, uriEdits in editsByUri:
+    var arr = newJArray()
+    for edit in uriEdits:
+      arr.add edit
+    changes[editUri] = arr
+  result = %*{"changes": changes}
 
 proc handleWorkspaceSymbol(lsp: MinLSP, params: JsonNode): JsonNode =
   let query = if params.hasKey("query"): params["query"].getStr else: ""
@@ -947,23 +1187,36 @@ proc handleWorkspaceSymbol(lsp: MinLSP, params: JsonNode): JsonNode =
         }
       }
     })
-  # Fix: we need the file path for workspace symbols
   result = %items
+
+proc documentEndPosition(content: string): tuple[line, character: int] =
+  var line = 0
+  var lastLineStart = 0
+  for i, ch in content:
+    if ch == '\n':
+      inc line
+      lastLineStart = i + 1
+  var lastLen = content.len - lastLineStart
+  if lastLen > 0 and content[^1] == '\r':
+    dec lastLen
+  result = (line: line, character: lastLen)
 
 proc handleTextDocumentFormatting(lsp: MinLSP, params: JsonNode): JsonNode =
   let textDocument = params["textDocument"]
   let uri = textDocument["uri"].getStr
+  let filePath = uriToPath(uri)
   let formattedOpt = lsp.formatDocument(uri)
   if formattedOpt.isSome:
+    let endPos = documentEndPosition(lsp.openFiles.getOrDefault(filePath, ""))
     result = %*[{
       "range": {
         "start": {"line": 0, "character": 0},
-        "end": {"line": 999999, "character": 999999}
+        "end": {"line": endPos.line, "character": endPos.character}
       },
       "newText": formattedOpt.get()
     }]
   else:
-    result = newJNull()
+    result = newJArray()
 
 proc handleTextDocumentDiagnostic(lsp: MinLSP, params: JsonNode): JsonNode =
   let textDocument = params["textDocument"]
@@ -1020,131 +1273,138 @@ proc handleTextDocumentDocumentSymbol(lsp: MinLSP, params: JsonNode): JsonNode =
   
   result = %items
 
+proc scheduleProjectScan(lsp: MinLSP) {.async.} =
+  ## Defer the initial scan so the initialize response is sent immediately.
+  await sleepAsync(10)
+  if not lsp.shutdownRequested and not lsp.projectScanned:
+    scanProjectAsync(lsp)
+
 proc handleMessage(lsp: MinLSP, message: LSPMessage, outs: AsyncFile) {.async.} =
   if message.lspMethod.isNone:
     debugLog("Message has no method, ignoring")
     return
-    
+
   let lspMethod = message.lspMethod.get()
   let id = message.id
   let params = if message.params.isSome: message.params.get() else: newJNull()
-  
+
   # Branch 1: Notifications (no id field)
   if id.isNone:
     debugLog("Handling notification: ", lspMethod)
-    
-    case lspMethod
-    of "initialized":
-      debugLog("Client initialized notification received")
-    
-    of "textDocument/didOpen":
-      handleTextDocumentDidOpen(lsp, params)
-    
-    of "textDocument/didChange":
-      handleTextDocumentDidChange(lsp, params)
-    
-    of "textDocument/didClose":
-      handleTextDocumentDidClose(lsp, params)
-    
-    of "exit":
-      debugLog("Exit notification received")
-      lsp.shutdownRequested = true
-    
-    else:
-      warnLog("Unknown notification: ", lspMethod)
-    
+
+    if lsp.shutdownReceived and lspMethod != "exit":
+      debugLog("Ignoring notification after shutdown: ", lspMethod)
+      return
+
+    try:
+      case lspMethod
+      of "initialized":
+        debugLog("Client initialized notification received")
+
+      of "textDocument/didOpen":
+        handleTextDocumentDidOpen(lsp, params)
+
+      of "textDocument/didChange":
+        handleTextDocumentDidChange(lsp, params)
+
+      of "textDocument/didClose":
+        handleTextDocumentDidClose(lsp, params)
+
+      of "exit":
+        debugLog("Exit notification received")
+        lsp.exitRequested = true
+        lsp.shutdownRequested = true
+
+      else:
+        warnLog("Unknown notification: ", lspMethod)
+    except CatchableError as e:
+      errorLog("Error handling notification ", lspMethod, ": ", e.msg)
+
     return
-  
+
   # Branch 2: Requests (has id field - must send response)
   debugLog("Handling request: ", lspMethod, " (id: ", $id.get(), ")")
   let requestId = id.get()
-  var result: JsonNode
-  var handled = true
-  
-  case lspMethod
-  of "initialize":
-    debugLog("Processing initialize request...")
-    result = handleInitialize(lsp, params)
-    scanProjectAsync(lsp)
-    debugLog("Initialize handled")
-  
-  of "shutdown":
-    result = handleShutdown(lsp)
-  
-  of "textDocument/completion":
-    result = handleTextDocumentCompletion(lsp, params)
-  
-  of "textDocument/hover":
-    result = handleTextDocumentHover(lsp, params)
-  
-  of "textDocument/definition":
-    result = handleTextDocumentDefinition(lsp, params)
-  
-  of "textDocument/documentSymbol":
-    result = handleTextDocumentDocumentSymbol(lsp, params)
 
-  of "textDocument/signatureHelp":
-    result = handleTextDocumentSignatureHelp(lsp, params)
+  if lsp.shutdownReceived:
+    await outs.sendJson(createErrorResponse(requestId, -32600,
+      "Invalid Request: server is shutting down"))
+    return
 
-  of "textDocument/references":
-    result = handleTextDocumentReferences(lsp, params)
+  var responseResult: JsonNode = newJNull()
+  try:
+    case lspMethod
+    of "initialize":
+      debugLog("Processing initialize request...")
+      responseResult = handleInitialize(lsp, params)
+      debugLog("Initialize handled")
 
-  of "textDocument/rename":
-    result = handleTextDocumentRename(lsp, params)
+    of "shutdown":
+      responseResult = handleShutdown(lsp)
 
-  of "workspace/symbol":
-    result = handleWorkspaceSymbol(lsp, params)
+    of "textDocument/completion":
+      responseResult = handleTextDocumentCompletion(lsp, params)
 
-  of "textDocument/formatting":
-    result = handleTextDocumentFormatting(lsp, params)
+    of "textDocument/hover":
+      responseResult = handleTextDocumentHover(lsp, params)
 
-  of "textDocument/diagnostic":
-    result = handleTextDocumentDiagnostic(lsp, params)
+    of "textDocument/definition":
+      responseResult = handleTextDocumentDefinition(lsp, params)
 
-  else:
-    handled = false
-    result = newJNull()
-    await outs.sendJson(createErrorResponse(requestId, -32601, fmt"Method not found: {lspMethod}"))
-  
-  if handled:
-    await outs.sendJson(createResponse(requestId, result))
+    of "textDocument/documentSymbol":
+      responseResult = handleTextDocumentDocumentSymbol(lsp, params)
 
-proc main(ins: AsyncFile, outs: AsyncFile) {.async.} =
+    of "textDocument/signatureHelp":
+      responseResult = handleTextDocumentSignatureHelp(lsp, params)
+
+    of "textDocument/references":
+      responseResult = handleTextDocumentReferences(lsp, params)
+
+    of "textDocument/rename":
+      responseResult = handleTextDocumentRename(lsp, params)
+
+    of "workspace/symbol":
+      responseResult = handleWorkspaceSymbol(lsp, params)
+
+    of "textDocument/formatting":
+      responseResult = handleTextDocumentFormatting(lsp, params)
+
+    of "textDocument/diagnostic":
+      responseResult = handleTextDocumentDiagnostic(lsp, params)
+
+    else:
+      await outs.sendJson(createErrorResponse(requestId, -32601,
+        fmt"Method not found: {lspMethod}"))
+      return
+  except KeyError, JsonKindError, ValueError:
+    await outs.sendJson(createErrorResponse(requestId, -32602,
+      "Invalid params: " & getCurrentExceptionMsg()))
+    return
+  except CatchableError as e:
+    errorLog("Error handling request ", lspMethod, ": ", e.msg)
+    await outs.sendJson(createErrorResponse(requestId, -32603,
+      "Internal error: " & e.msg))
+    return
+
+  await outs.sendJson(createResponse(requestId, responseResult))
+  if lspMethod == "initialize":
+    asyncCheck scheduleProjectScan(lsp)
+
+proc main(ins: AsyncFile, outs: AsyncFile): Future[int] {.async.} =
   ## Main server loop using async streams like nimlsp
   initLSP()
-  
+
   infoLog("minlsp server started")
-  
+
   var consecutiveErrors = 0
   const maxConsecutiveErrors = 5
-  
-  while not lspInstance.shutdownRequested:
+
+  while not lspInstance.exitRequested:
+    var frame: string
     try:
       debugLog("Waiting for LSP message...")
-      let frame = await ins.readFrame()
+      frame = await ins.readFrame()
       debugLog("Got frame")
-      
-      let jsonNode = parseJson(frame)
-      let message = LSPMessage(
-        jsonrpc: jsonNode["jsonrpc"].getStr,
-        id: if jsonNode.hasKey("id"): some(jsonNode["id"]) else: none(JsonNode),
-        lspMethod: if jsonNode.hasKey("method"): some(jsonNode["method"].getStr) else: none(string),
-        params: if jsonNode.hasKey("params"): some(jsonNode["params"]) else: none(JsonNode),
-        result: if jsonNode.hasKey("result"): some(jsonNode["result"]) else: none(JsonNode),
-        error: if jsonNode.hasKey("error"): some(jsonNode["error"]) else: none(JsonNode)
-      )
-      
-      consecutiveErrors = 0
-      infoLog("Received message, method: ", message.lspMethod.get("<none>"))
-      await handleMessage(lspInstance, message, outs)
-      infoLog("Message handled successfully")
-    except ValueError:
-      let msg = getCurrentExceptionMsg()
-      errorLog("Protocol error: ", msg)
-      consecutiveErrors += 1
-      if consecutiveErrors >= maxConsecutiveErrors:
-        errorLog("Too many consecutive errors, stopping server")
-        break
     except IOError, OSError:
       let msg = getCurrentExceptionMsg()
       if msg.contains("EOF"):
@@ -1152,16 +1412,74 @@ proc main(ins: AsyncFile, outs: AsyncFile) {.async.} =
       else:
         infoLog("Client disconnected: ", msg)
       break
-    except:
-      let msg = getCurrentExceptionMsg()
-      errorLog("Error processing message: ", msg)
-      errorLog("Exception type: ", $getCurrentException().name)
+    except BaseProtocolError as e:
+      errorLog("Malformed LSP frame: ", e.msg)
+      break
+
+    var jsonNode: JsonNode
+    try:
+      jsonNode = parseJson(frame)
+    except JsonParsingError as e:
+      errorLog("JSON parse error: ", e.msg)
+      await outs.sendJson(createErrorResponse(newJNull(), -32700,
+        "Parse error: " & e.msg))
       consecutiveErrors += 1
       if consecutiveErrors >= maxConsecutiveErrors:
         errorLog("Too many consecutive errors, stopping server")
         break
-  
+      continue
+
+    if jsonNode.kind != JObject:
+      await outs.sendJson(createErrorResponse(newJNull(), -32600,
+        "Invalid Request"))
+      continue
+
+    let jsonrpc =
+      if jsonNode.hasKey("jsonrpc") and jsonNode["jsonrpc"].kind == JString:
+        jsonNode["jsonrpc"].getStr
+      else:
+        ""
+    if jsonrpc != "2.0":
+      let reqId = if jsonNode.hasKey("id"): jsonNode["id"] else: newJNull()
+      await outs.sendJson(createErrorResponse(reqId, -32600,
+        "Invalid Request: missing or invalid jsonrpc version"))
+      continue
+
+    var methodOpt = none(string)
+    if jsonNode.hasKey("method") and jsonNode["method"].kind == JString:
+      methodOpt = some(jsonNode["method"].getStr)
+    let message = LSPMessage(
+      jsonrpc: jsonrpc,
+      id: if jsonNode.hasKey("id"): some(jsonNode["id"]) else: none(JsonNode),
+      lspMethod: methodOpt,
+      params: if jsonNode.hasKey("params"): some(jsonNode["params"]) else: none(JsonNode),
+      result: if jsonNode.hasKey("result"): some(jsonNode["result"]) else: none(JsonNode),
+      error: if jsonNode.hasKey("error"): some(jsonNode["error"]) else: none(JsonNode)
+    )
+
+    consecutiveErrors = 0
+    debugLog("Received message, method: ", message.lspMethod.get("<none>"))
+    try:
+      await handleMessage(lspInstance, message, outs)
+      debugLog("Message handled successfully")
+    except CatchableError as e:
+      errorLog("Error processing message: ", e.msg)
+      if message.id.isSome:
+        try:
+          await outs.sendJson(createErrorResponse(message.id.get(), -32603,
+            "Internal error: " & e.msg))
+        except IOError, OSError:
+          break
+      consecutiveErrors += 1
+      if consecutiveErrors >= maxConsecutiveErrors:
+        errorLog("Too many consecutive errors, stopping server")
+        break
+
+  var exitCode = 0
+  if lspInstance.exitRequested and not lspInstance.shutdownReceived:
+    exitCode = 1
   infoLog("minlsp server stopped")
+  return exitCode
 
 when isMainModule:
   import std/parseopt
@@ -1209,4 +1527,4 @@ when isMainModule:
     var
       ins = newAsyncFile(stdin.getOsFileHandle().AsyncFD)
       outs = newAsyncFile(stdout.getOsFileHandle().AsyncFD)
-    waitFor main(ins, outs)
+    quit(waitFor main(ins, outs))
