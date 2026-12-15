@@ -593,4 +593,44 @@ block parse_nimble_requires_handles_multiline_blocks:
   doAssert deps == @["jsony", "httpx"], "got: " & $deps
   removeDir(testDir)
 
+block parser_handles_bom_shebang_and_source_filters:
+  let testDir = getTempDir() / "minlsp_ntagger_preprocess"
+  createDir(testDir)
+  let bomFile = testDir / "bom.nim"
+  let shebangFile = testDir / "shebang.nim"
+  let filterFile = testDir / "filter.nim"
+  writeFile(bomFile, "\xEF\xBB\xBFproc bomProc*() = discard\n")
+  writeFile(shebangFile, "#!/usr/bin/env nim\nproc shebangProc*() = discard\n")
+  writeFile(filterFile, "#?replace(\"FILTER_NAME\", \"filteredName\")\nproc FILTER_NAME*() = discard\n")
+
+  let lsp = initMinLSP()
+  var foundBom = false
+  for tag in lsp.generateCtagsForFile(bomFile):
+    if tag.name == "bomProc": foundBom = true
+  doAssert foundBom
+
+  var foundShebang = false
+  for tag in lsp.generateCtagsForFile(shebangFile):
+    if tag.name == "shebangProc": foundShebang = true
+  doAssert foundShebang
+
+  var foundFiltered = false
+  for tag in lsp.generateCtagsForFile(filterFile):
+    if tag.name == "filteredName": foundFiltered = true
+  doAssert foundFiltered
+
+  removeDir(testDir)
+
+block tag_columns_use_utf16_code_units:
+  let testFile = createTempTestFile("let s = \"😀é\"; proc greet() = discard\n")
+  let lsp = initMinLSP()
+  let tags = lsp.generateCtagsForFile(testFile)
+  var foundGreet = false
+  for tag in tags:
+    if tag.name == "greet":
+      foundGreet = true
+      doAssert tag.col == 20
+  doAssert foundGreet
+  cleanupTempFiles()
+
 # Tests pass silently

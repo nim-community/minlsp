@@ -675,4 +675,118 @@ block workspace_symbols_empty_query_returns_results:
   let symbols = lsp.getWorkspaceSymbols("")
   doAssert symbols.len > 0
 
+block utf16_positions_and_tag_columns:
+  let testFile = createTempTestFile(
+    "let s = \"😀é\"; proc greet(name: string): string =\n" &
+    "  name\n" &
+    "let t = \"😀\"; proc call() = greet(\"hi\")\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+
+  var greetTag: Tag
+  var foundGreet = false
+  for tag in lsp.ctagsCache[testFile]:
+    if tag.name == "greet":
+      greetTag = tag
+      foundGreet = true
+  doAssert foundGreet
+  doAssert greetTag.col == 20
+
+  let defs = lsp.findDefinition(uri, 2, 30)
+  doAssert defs.len == 1
+  doAssert defs[0].range.startPos.line == 0
+  doAssert defs[0].range.startPos.character == 20
+  doAssert defs[0].range.endPos.character == 25
+  doAssert lsp.getHover(uri, 2, 30).isSome
+
+cleanupTempFiles()
+
+block unopened_files_fall_back_to_disk:
+  let testFile = createTempTestFile(
+    "proc diskOnly(x: int): int =\n" &
+    "  x\n" &
+    "proc call() = diskOnly(1)\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  discard lsp.generateCtagsForFile(testFile)
+  doAssert not lsp.openFiles.hasKey(testFile)
+
+  let defs = lsp.findDefinition(uri, 2, 18)
+  doAssert defs.len == 1
+  doAssert defs[0].range.startPos.line == 0
+  doAssert lsp.getHover(uri, 2, 18).isSome
+  doAssert lsp.getCompletions(uri, 2, 18).len > 0
+  doAssert lsp.getSignatureHelp(uri, 2, 23).isSome
+  let edits = lsp.renameSymbol(uri, 2, 18, "renamedDiskOnly")
+  doAssert edits.len == 2
+
+cleanupTempFiles()
+
+block references_and_rename_skip_comments_and_strings:
+  let testFile = createTempTestFile(
+    "# greet line comment\n" &
+    "#[ greet block\n" &
+    "greet inside block ]#\n" &
+    "let a = \"greet string\"\n" &
+    "let b = \"\"\"\n" &
+    "greet triple\n" &
+    "\"\"\"\n" &
+    "let r = r\"greet raw\"\n" &
+    "proc greet() = discard\n" &
+    "proc call() = greet()\n")
+  let lsp = initMinLSP()
+  let uri = "file://" & testFile
+  lsp.updateFile(uri, readFile(testFile), immediate = true)
+
+  let refs = lsp.getReferences(uri, 8, 7, true)
+  doAssert refs.len == 2
+  doAssert refs[0].range.startPos.line == 8
+  doAssert refs[1].range.startPos.line == 9
+  doAssert refs[1].range.startPos.character == 14
+
+  let withoutDecl = lsp.getReferences(uri, 8, 7, false)
+  doAssert withoutDecl.len == 1
+  doAssert withoutDecl[0].range.startPos.line == 9
+
+  let edits = lsp.renameSymbol(uri, 8, 7, "welcome")
+  doAssert edits.len == 2
+  doAssert edits[0].startLine == 8
+  doAssert edits[1].startLine == 9
+
+cleanupTempFiles()
+
+block definition_hover_and_completion_rank_imported_modules:
+  let testDir = getTempDir() / "minlsp_import_rank_test"
+  createDir(testDir)
+  let utilsFile = testDir / "utils.nim"
+  let otherFile = testDir / "other.nim"
+  let mainFile = testDir / "main.nim"
+  writeFile(utilsFile, "proc target(x: int): int =\n  x\n")
+  writeFile(otherFile, "proc target(y: string): string =\n  y\n")
+  writeFile(mainFile, "import utils\nproc use() = target(1)\n")
+
+  let lsp = initMinLSP()
+  # Insert the non-imported module first to make ranking observable.
+  discard lsp.generateCtagsForFile(otherFile)
+  discard lsp.generateCtagsForFile(utilsFile)
+  discard lsp.generateCtagsForFile(mainFile)
+  let uri = "file://" & mainFile
+
+  let defs = lsp.findDefinition(uri, 1, 15)
+  doAssert defs.len == 2
+  doAssert defs[0].uri == "file://" & utilsFile
+  doAssert defs[1].uri == "file://" & otherFile
+
+  let hover = lsp.getHover(uri, 1, 15)
+  doAssert hover.isSome
+  doAssert hover.get().contents[0].contains("x: int")
+
+  let comps = lsp.getCompletions(uri, 1, 15)
+  doAssert comps.len > 0
+  doAssert comps[0].label == "target"
+  doAssert comps[0].detail.contains("x: int")
+
+  removeDir(testDir)
+
 # Tests pass silently - only output on failure

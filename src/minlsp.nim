@@ -1,5 +1,5 @@
 import std/[algorithm, asyncdispatch, asyncfile, json, options, os, osproc, sets, strformat, strutils, tables, times]
-import minlsp/[ntagger, logger]
+import minlsp/[ntagger, logger, textpos]
 import compiler/[options, idents]
 import minlsp/baseprotocol
 
@@ -21,6 +21,7 @@ type
     tagIndex: Table[string, seq[Tag]]   # maps tag.name -> all tags with that name
     depFiles: HashSet[string]           # tracks files indexed from nimble deps
     externalFiles: HashSet[string]      # tracks stdlib/dependency files excluded from workspace edits
+    importsCache: Table[string, seq[string]]
     nimbleFile: string                  # path to project .nimble file
     nimbleMtime: Time                   # last known mtime of .nimble file
 
@@ -155,6 +156,7 @@ proc initMinLSP*(): MinLSP =
     tagIndex: initTable[string, seq[Tag]](),
     depFiles: initHashSet[string](),
     externalFiles: initHashSet[string](),
+    importsCache: initTable[string, seq[string]](),
     nimbleFile: "",
     nimbleMtime: initTime(0, 0)
   )
@@ -202,7 +204,10 @@ proc scanProjectAsync*(lsp: MinLSP)
 
 proc generateCtagsForContent*(lsp: MinLSP, filePath, content: string): seq[Tag] =
   try:
-    result = collectTagsForString(lsp.conf, lsp.cache, filePath, content, includePrivate = true)
+    let info = collectFileInfoForString(lsp.conf, lsp.cache, filePath, content,
+                                        includePrivate = true)
+    result = info.tags
+    lsp.importsCache[filePath] = info.imports
     lsp.setFileTags(filePath, result)
     debugLog("Generated ", $result.len, " tags for ", filePath)
   except ValueError, IOError, OSError:
@@ -210,13 +215,57 @@ proc generateCtagsForContent*(lsp: MinLSP, filePath, content: string): seq[Tag] 
     result = @[]
 
 proc generateCtagsForFile*(lsp: MinLSP, filePath: string): seq[Tag] =
+  var content: string
   try:
-    result = collectTagsForFile(lsp.conf, lsp.cache, filePath, includePrivate = true)
-    lsp.setFileTags(filePath, result)
-    debugLog("Generated ", $result.len, " tags for ", filePath)
-  except ValueError, IOError, OSError:
-    errorLog("Failed to generate ctags for ", filePath, ": ", getCurrentExceptionMsg())
-    result = @[]
+    content = readFile(filePath)
+  except IOError, OSError:
+    errorLog("Failed to read ", filePath, ": ", getCurrentExceptionMsg())
+    return @[]
+  result = lsp.generateCtagsForContent(filePath, content)
+
+proc getFileContent*(lsp: MinLSP, filePath: string): string =
+  ## Prefer the in-memory editor buffer; fall back to disk for unopened files.
+  if lsp.openFiles.hasKey(filePath):
+    return lsp.openFiles[filePath]
+  try:
+    result = readFile(filePath)
+  except IOError, OSError:
+    result = ""
+
+proc moduleNameOfPath(path: string): string =
+  let normalized = path.replace('\\', '/')
+  let parts = normalized.split('/')
+  let base = if parts.len > 0: parts[^1] else: normalized
+  result = splitFile(base).name
+
+proc importedModuleStems(lsp: MinLSP, filePath, content: string): HashSet[string] =
+  var imports: seq[string]
+  if lsp.importsCache.hasKey(filePath):
+    imports = lsp.importsCache[filePath]
+  else:
+    imports = collectImportsForString(lsp.conf, lsp.cache, filePath, content)
+    lsp.importsCache[filePath] = imports
+  result = initHashSet[string]()
+  for imp in imports:
+    let stem = moduleNameOfPath(imp)
+    if stem.len > 0:
+      result.incl(nimIdentNormalize(stem))
+
+proc orderTagsByRelevance(tags: seq[Tag], filePath: string,
+                          imports: HashSet[string]): seq[Tag] =
+  var sameFile: seq[Tag] = @[]
+  var imported: seq[Tag] = @[]
+  var other: seq[Tag] = @[]
+  for tag in tags:
+    if tag.file == filePath:
+      sameFile.add tag
+    else:
+      let stem = nimIdentNormalize(moduleNameOfPath(tag.file))
+      if imports.contains(stem):
+        imported.add tag
+      else:
+        other.add tag
+  result = sameFile & imported & other
 
 proc extractLine(content: string, line: int): string =
   ## Extract a single line from `content` without splitting the whole file.
@@ -236,26 +285,33 @@ proc extractWordAtPosition(content: string, line, character: int): tuple[word: s
   let currentLine = extractLine(content, line)
   if currentLine.len == 0:
     return ("", 0, 0, 0, 0)
-  if character < 0 or character > currentLine.len:
+  let logicalLine =
+    if currentLine.len > 0 and currentLine[^1] == '\r':
+      currentLine[0 ..< currentLine.len - 1]
+    else:
+      currentLine
+  let lineUnits = utf16Length(logicalLine)
+  if character < 0 or character > lineUnits:
     return ("", 0, 0, 0, 0)
-  var start = character
-  var wordEnd = character
-  while start > 0 and currentLine[start-1] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+  let byteCol = utf16ColToByteCol(logicalLine, character)
+  var start = byteCol
+  var wordEnd = byteCol
+  while start > 0 and logicalLine[start-1] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
     dec(start)
-  while wordEnd < currentLine.len and currentLine[wordEnd] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+  while wordEnd < logicalLine.len and logicalLine[wordEnd] in {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
     inc(wordEnd)
   if start >= wordEnd:
     return ("", 0, 0, 0, 0)
-  result.word = currentLine[start..<wordEnd]
+  result.word = logicalLine[start..<wordEnd]
   result.lineStart = line
-  result.colStart = start
+  result.colStart = byteColToUtf16Col(logicalLine, start)
   result.lineEnd = line
-  result.colEnd = wordEnd
+  result.colEnd = byteColToUtf16Col(logicalLine, wordEnd)
 
 proc tagRange(tag: Tag): Range =
   let line = max(0, tag.line - 1)
   let startCol = max(0, tag.col)
-  let endCol = startCol + max(tag.name.len, 1)
+  let endCol = startCol + max(utf16Length(tag.name), 1)
   result = Range(
     startPos: Position(line: line, character: startCol),
     endPos: Position(line: line, character: endCol)
@@ -264,7 +320,7 @@ proc tagRange(tag: Tag): Range =
 proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): seq[Location] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   if word.len == 0:
     return @[]
@@ -275,20 +331,14 @@ proc findDefinition*(lsp: MinLSP, fileUri: string, line: int, character: int): s
     debugLog("findDefinition: no tagIndex entries for '", word, "'")
     return @[]
 
-  # Return all definition candidates with matching name.
-  # Without semantic analysis we cannot disambiguate overloads at call sites,
-  # so the client (or user) can pick from the list. Prefer candidates in the
-  # current file while preserving relative order.
-  var sameFile: seq[Tag] = @[]
-  var otherFiles: seq[Tag] = @[]
+  # Return all definition candidates with matching name, ranked by
+  # same-file, imported modules, then everything else.
+  var filtered: seq[Tag] = @[]
   for tag in candidates:
-    if tag.kind notin definitionKinds:
-      continue
-    if tag.file == filePath:
-      sameFile.add tag
-    else:
-      otherFiles.add tag
-  for tag in sameFile & otherFiles:
+    if tag.kind in definitionKinds:
+      filtered.add tag
+  let imports = importedModuleStems(lsp, filePath, content)
+  for tag in orderTagsByRelevance(filtered, filePath, imports):
     result.add(Location(uri: pathToUri(tag.file), range: tagRange(tag)))
   debugLog("findDefinition: ", $result.len, "/", $candidates.len,
            " locations for '", word, "'")
@@ -313,24 +363,28 @@ proc tagToSymbolKind(k: TagKind): SymbolKind =
   of tkLet, tkConst: SymbolKind.Constant
   of tkMacro, tkTemplate: SymbolKind.Function
 
-type RankedCompletion = tuple[item: CompletionItem, isLocal: bool]
+type RankedCompletion = tuple[item: CompletionItem, priority: int]
 
 proc getCompletions*(lsp: MinLSP, fileUri: string, line: int, character: int): seq[CompletionItem] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   let normWord = nimIdentNormalize(word)
+  let imports = importedModuleStems(lsp, filePath, content)
 
   const maxResults = 100
   var seen = initHashSet[string]()
   var ranked: seq[RankedCompletion] = @[]
 
-  for pass in 0..1:
-    let wantLocal = pass == 0
+  for pass in 0..2:
     for file, tags in lsp.ctagsCache:
-      let isLocal = file == filePath
-      if isLocal != wantLocal:
+      let moduleStem = nimIdentNormalize(moduleNameOfPath(file))
+      let priority =
+        if file == filePath: 0
+        elif imports.contains(moduleStem): 1
+        else: 2
+      if priority != pass:
         continue
       for tag in tags:
         if normWord.len == 0 or tag.normName.startsWith(normWord):
@@ -344,12 +398,12 @@ proc getCompletions*(lsp: MinLSP, fileUri: string, line: int, character: int): s
               detail: tag.signature,
               documentation: tag.docComment.strip()
             ),
-            isLocal: isLocal
+            priority: priority
           ))
 
   ranked.sort(proc (a, b: RankedCompletion): int =
-    if a.isLocal != b.isLocal:
-      return if a.isLocal: -1 else: 1
+    if a.priority != b.priority:
+      return cmp(a.priority, b.priority)
     result = cmpIgnoreCase(a.item.label, b.item.label)
     if result == 0:
       result = cmp(a.item.label, b.item.label)
@@ -385,16 +439,15 @@ proc buildHoverText(tag: Tag): string =
 proc getHover*(lsp: MinLSP, fileUri: string, line: int, character: int): Option[Hover] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   if word.len == 0:
     return none(Hover)
 
-  var matches: seq[Tag] = @[]
   let normWord = nimIdentNormalize(word)
   let candidates = lsp.tagIndex.getOrDefault(normWord)
-  for tag in candidates:
-    matches.add(tag)
+  let imports = importedModuleStems(lsp, filePath, content)
+  var matches: seq[Tag] = orderTagsByRelevance(candidates, filePath, imports)
 
   # Deduplicate matches (same symbol may appear from multiple sources)
   var seen = initHashSet[string]()
@@ -431,8 +484,8 @@ proc positionToOffset(content: string, line, character: int): int =
   var lineEnd = i
   if lineEnd > lineStart and content[lineEnd - 1] == '\r':
     dec lineEnd
-  let col = min(max(0, character), lineEnd - lineStart)
-  result = lineStart + col
+  let logicalLine = content[lineStart ..< lineEnd]
+  result = lineStart + utf16ColToByteCol(logicalLine, max(0, character))
 
 proc findOpenParenBefore(content: string, cursorOffset: int): int =
   var pos = cursorOffset
@@ -560,7 +613,7 @@ proc activeParameterIndex(content: string, openParen, cursorOffset: int): int =
 proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int): Option[SignatureHelp] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   if content.len == 0:
     return none(SignatureHelp)
 
@@ -575,13 +628,15 @@ proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int):
   let sigKinds = {tkProc, tkFunc, tkMethod, tkMacro, tkTemplate, tkConverter, tkIterator}
   let normWord = nimIdentNormalize(word)
   let candidates = lsp.tagIndex.getOrDefault(normWord)
-  var matches: seq[Tag] = @[]
+  var filtered: seq[Tag] = @[]
   for tag in candidates:
-    if tag.kind notin sigKinds:
-      continue
-    matches.add(tag)
-  if matches.len == 0:
+    if tag.kind in sigKinds:
+      filtered.add(tag)
+  if filtered.len == 0:
     return none(SignatureHelp)
+
+  let imports = importedModuleStems(lsp, filePath, content)
+  let matches = orderTagsByRelevance(filtered, filePath, imports)
 
   # Deduplicate matches (same symbol may appear from multiple sources)
   var seen = initHashSet[string]()
@@ -591,11 +646,11 @@ proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int):
     if not seen.contains(key):
       seen.incl(key)
       uniqueMatches.add(tag)
-  matches = uniqueMatches
+  let orderedMatches = uniqueMatches
 
   let activeParam = activeParameterIndex(content, openParen, cursorOffset)
   var signatures: seq[SignatureInformation] = @[]
-  for tag in matches:
+  for tag in orderedMatches:
     var label = tag.name
     if tag.signature.len > 0:
       label = tag.name & tag.signature
@@ -620,23 +675,163 @@ proc getSignatureHelp*(lsp: MinLSP, fileUri: string, line: int, character: int):
 
 type WordOccurrence = tuple[line, col, length: int]
 
+proc advanceScanPosition(text: string, stop: int, i: var int, line: var int,
+                         col: var int) =
+  let limit = min(max(stop, i), text.len)
+  while i < limit:
+    if text[i] == '\n':
+      inc line
+      col = 0
+      inc i
+    else:
+      let step = utf8Step(text, i)
+      if step.bytes <= 0:
+        inc i
+        inc col
+      else:
+        i += step.bytes
+        col += step.units
+
+proc skipLineComment(text: string, start: int): int =
+  var i = start
+  while i < text.len and text[i] notin {'\n', '\r'}:
+    inc i
+  result = i
+
+proc skipNimBlockComment(text: string, start: int): int =
+  var depth = 1
+  var i = start + 2
+  while i < text.len and depth > 0:
+    if i + 1 < text.len and text[i] == '#' and text[i + 1] == '[':
+      inc depth
+      i += 2
+    elif i + 1 < text.len and text[i] == ']' and text[i + 1] == '#':
+      dec depth
+      i += 2
+    else:
+      inc i
+  result = i
+
+proc skipDocBlockComment(text: string, start: int): int =
+  var depth = 1
+  var i = start + 3
+  while i < text.len and depth > 0:
+    if i + 2 < text.len and text[i] == '#' and text[i + 1] == '#' and
+        text[i + 2] == '[':
+      inc depth
+      i += 3
+    elif i + 2 < text.len and text[i] == ']' and text[i + 1] == '#' and
+        text[i + 2] == '#':
+      dec depth
+      i += 3
+    else:
+      inc i
+  result = i
+
+proc skipQuotedString(text: string, start: int, isRaw: bool): int =
+  if start + 2 < text.len and text[start] == '"' and text[start + 1] == '"' and
+      text[start + 2] == '"':
+    var i = start + 3
+    while i + 2 < text.len:
+      if text[i] == '"' and text[i + 1] == '"' and text[i + 2] == '"':
+        return i + 3
+      inc i
+    return text.len
+  var i = start + 1
+  if isRaw:
+    while i < text.len:
+      if text[i] == '"':
+        if i + 1 < text.len and text[i + 1] == '"':
+          i += 2
+        else:
+          return i + 1
+      elif text[i] == '\n':
+        return i
+      else:
+        inc i
+    return i
+  while i < text.len:
+    if text[i] == '\\' and i + 1 < text.len:
+      i += 2
+    elif text[i] == '"':
+      return i + 1
+    elif text[i] == '\n':
+      return i
+    else:
+      inc i
+  result = i
+
+proc skipCharLiteral(text: string, start: int): int =
+  var i = start + 1
+  while i < text.len:
+    if text[i] == '\\' and i + 1 < text.len:
+      i += 2
+    elif text[i] == '\'':
+      return i + 1
+    elif text[i] == '\n':
+      return i
+    else:
+      inc i
+  result = i
+
+proc skipQuotedIdentifier(text: string, start: int): int =
+  var i = start + 1
+  while i < text.len:
+    if text[i] == '`':
+      return i + 1
+    elif text[i] == '\n':
+      return i
+    else:
+      inc i
+  result = i
+
 proc scanWordOccurrences(text, normWord: string): seq[WordOccurrence] =
   var i = 0
   var line = 0
-  var lineStart = 0
+  var col = 0
   while i < text.len:
-    if text[i] in identChars:
+    let c = text[i]
+    if c in identChars:
       let start = i
       while i < text.len and text[i] in identChars:
         inc i
-      let token = text[start ..< i]
-      if nimIdentNormalize(token) == normWord:
-        result.add((line: line, col: start - lineStart, length: i - start))
-    else:
-      if text[i] == '\n':
-        inc line
-        lineStart = i + 1
+      let tokenLen = i - start
+      let isRawStringPrefix = i < text.len and text[i] == '"'
+      if not isRawStringPrefix and nimIdentNormalize(text[start ..< i]) == normWord:
+        result.add((line: line, col: col, length: tokenLen))
+      col += tokenLen
+    elif c == '#':
+      if i + 2 < text.len and text[i + 1] == '#' and text[i + 2] == '[':
+        let stop = skipDocBlockComment(text, i)
+        advanceScanPosition(text, stop, i, line, col)
+      elif i + 1 < text.len and text[i + 1] == '[':
+        let stop = skipNimBlockComment(text, i)
+        advanceScanPosition(text, stop, i, line, col)
+      else:
+        let stop = skipLineComment(text, i)
+        advanceScanPosition(text, stop, i, line, col)
+    elif c == '"':
+      let isRaw = i > 0 and text[i - 1] in identChars
+      let stop = skipQuotedString(text, i, isRaw)
+      advanceScanPosition(text, stop, i, line, col)
+    elif c == '\'':
+      let stop = skipCharLiteral(text, i)
+      advanceScanPosition(text, stop, i, line, col)
+    elif c == '`':
+      let stop = skipQuotedIdentifier(text, i)
+      advanceScanPosition(text, stop, i, line, col)
+    elif c == '\n':
+      inc line
+      col = 0
       inc i
+    else:
+      let step = utf8Step(text, i)
+      if step.bytes <= 0:
+        inc i
+        inc col
+      else:
+        i += step.bytes
+        col += step.units
 
 proc findWordInWorkspace(lsp: MinLSP, word: string): seq[tuple[path: string, occ: WordOccurrence]] =
   let normWord = nimIdentNormalize(word)
@@ -661,19 +856,21 @@ proc findWordInWorkspace(lsp: MinLSP, word: string): seq[tuple[path: string, occ
 proc getReferences*(lsp: MinLSP, fileUri: string, line: int, character: int, includeDeclaration: bool): seq[Location] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   if word.len == 0:
     return
   let normWord = nimIdentNormalize(word)
-  var declarationLines = initHashSet[string]()
+  var declarationLocations = initHashSet[string]()
   if not includeDeclaration:
     for tag in lsp.tagIndex.getOrDefault(normWord):
       if tag.kind in definitionKinds:
-        declarationLines.incl(tag.file & ":" & $max(0, tag.line - 1))
+        declarationLocations.incl(tag.file & ":" & $max(0, tag.line - 1) &
+                                  ":" & $max(0, tag.col))
   let matches = lsp.findWordInWorkspace(word)
   for m in matches:
-    if not includeDeclaration and (m.path & ":" & $m.occ.line) in declarationLines:
+    if not includeDeclaration and
+        (m.path & ":" & $m.occ.line & ":" & $m.occ.col) in declarationLocations:
       continue
     result.add(Location(
       uri: pathToUri(m.path),
@@ -716,9 +913,9 @@ proc getWorkspaceSymbols*(lsp: MinLSP, query: string): seq[DocumentSymbol] =
 proc getDiagnostics*(lsp: MinLSP, fileUri: string): seq[tuple[message: string, line, col: int, severity: int]] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  if not lsp.openFiles.hasKey(filePath):
+  if not lsp.openFiles.hasKey(filePath) and not fileExists(filePath):
     return
-  let content = lsp.openFiles[filePath]
+  let content = getFileContent(lsp, filePath)
   for diagnostic in collectSyntaxDiagnostics(lsp.conf, lsp.cache, filePath, content):
     result.add((
       message: diagnostic.message,
@@ -729,12 +926,12 @@ proc getDiagnostics*(lsp: MinLSP, fileUri: string): seq[tuple[message: string, l
 
 proc formatDocument*(lsp: MinLSP, fileUri: string): Option[string] =
   let filePath = uriToPath(fileUri)
-  if not lsp.openFiles.hasKey(filePath):
+  if not lsp.openFiles.hasKey(filePath) and not fileExists(filePath):
     return none(string)
   let nimpretty = findExe("nimpretty")
   if nimpretty.len == 0:
     return none(string)
-  let content = lsp.openFiles[filePath]
+  let content = getFileContent(lsp, filePath)
   inc lsp.formatTempCounter
   let tmpFile = getTempDir() / ("minlsp_format_" & $getCurrentProcessId() &
                                 "_" & $lsp.formatTempCounter & ".nim")
@@ -766,7 +963,7 @@ proc isValidIdentifier(name: string): bool =
 proc renameSymbol*(lsp: MinLSP, fileUri: string, line: int, character: int, newName: string): seq[tuple[uri: string, startLine, startCol, endLine, endCol: int]] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  let content = lsp.openFiles.getOrDefault(filePath, "")
+  let content = getFileContent(lsp, filePath)
   let (word, _, _, _, _) = extractWordAtPosition(content, line, character)
   if word.len == 0 or not isValidIdentifier(newName):
     return
@@ -783,8 +980,9 @@ proc renameSymbol*(lsp: MinLSP, fileUri: string, line: int, character: int, newN
 proc getDocumentSymbols*(lsp: MinLSP, fileUri: string): seq[DocumentSymbol] =
   ensureUpToDate(lsp)
   let filePath = uriToPath(fileUri)
-  if not lsp.ctagsCache.hasKey(filePath) and lsp.openFiles.hasKey(filePath):
-    discard lsp.generateCtagsForContent(filePath, lsp.openFiles[filePath])
+  if not lsp.ctagsCache.hasKey(filePath) and
+      (lsp.openFiles.hasKey(filePath) or fileExists(filePath)):
+    discard lsp.generateCtagsForContent(filePath, getFileContent(lsp, filePath))
   if lsp.ctagsCache.hasKey(filePath):
     for tag in lsp.ctagsCache[filePath]:
       let r = tagRange(tag)
@@ -807,6 +1005,7 @@ proc debouncedGenerateCtags(lsp: MinLSP, filePath: string, expectedTick: int) {.
 proc updateFile*(lsp: MinLSP, fileUri: string, content: string, immediate: bool = false) =
   let filePath = uriToPath(fileUri)
   lsp.openFiles[filePath] = content
+  lsp.importsCache.del(filePath)
   if immediate:
     lsp.pendingUpdates.del(filePath)
     discard lsp.generateCtagsForContent(filePath, content)
@@ -820,6 +1019,7 @@ proc removeFile*(lsp: MinLSP, fileUri: string) =
   lsp.openFiles.del(filePath)
   lsp.removeFileTagsFromIndex(filePath)
   lsp.ctagsCache.del(filePath)
+  lsp.importsCache.del(filePath)
   lsp.pendingUpdates.del(filePath)
 
 # LSP Protocol - using baseprotocol from nimlsp
@@ -840,6 +1040,7 @@ proc mergeDirectoryTags(lsp: MinLSP, tags: seq[Tag], trackDeps = false,
     if lsp.openFiles.hasKey(file):
       continue
     lsp.ctagsCache[file] = fileTags
+    lsp.importsCache.del(file)
     if trackDeps:
       lsp.depFiles.incl(file)
     if trackExternal:
@@ -854,6 +1055,7 @@ proc scanDependencies(lsp: MinLSP) =
   # Remove old dependency tags
   for file in lsp.depFiles:
     lsp.ctagsCache.del(file)
+    lsp.importsCache.del(file)
     lsp.externalFiles.excl(file)
   lsp.depFiles.clear()
 
@@ -1196,10 +1398,11 @@ proc documentEndPosition(content: string): tuple[line, character: int] =
     if ch == '\n':
       inc line
       lastLineStart = i + 1
-  var lastLen = content.len - lastLineStart
-  if lastLen > 0 and content[^1] == '\r':
-    dec lastLen
-  result = (line: line, character: lastLen)
+  var lastEnd = content.len
+  if lastEnd > lastLineStart and content[lastEnd - 1] == '\r':
+    dec lastEnd
+  let lastLine = content[lastLineStart ..< lastEnd]
+  result = (line: line, character: utf16Length(lastLine))
 
 proc handleTextDocumentFormatting(lsp: MinLSP, params: JsonNode): JsonNode =
   let textDocument = params["textDocument"]
@@ -1207,7 +1410,7 @@ proc handleTextDocumentFormatting(lsp: MinLSP, params: JsonNode): JsonNode =
   let filePath = uriToPath(uri)
   let formattedOpt = lsp.formatDocument(uri)
   if formattedOpt.isSome:
-    let endPos = documentEndPosition(lsp.openFiles.getOrDefault(filePath, ""))
+    let endPos = documentEndPosition(getFileContent(lsp, filePath))
     result = %*[{
       "range": {
         "start": {"line": 0, "character": 0},

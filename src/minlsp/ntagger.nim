@@ -1,7 +1,8 @@
 import std/[os, strutils, algorithm, parseopt, osproc, threadpool, tables]
 
-import compiler/[ast, syntaxes, options, idents, msgs, pathutils, renderer, lineinfos, lexer]
-from compiler/parser import parseString
+import ./textpos
+import compiler/[ast, syntaxes, options, idents, msgs, pathutils, renderer,
+                  lineinfos, lexer, llstream]
 
 type
   TagKind* = enum
@@ -24,6 +25,10 @@ type
     message*: string
     line*: int
     col*: int
+
+  FileInfo* = object
+    tags*: seq[Tag]
+    imports*: seq[string]
 
 proc tagKindName*(k: TagKind): string =
   case k
@@ -344,23 +349,105 @@ proc collectTagsFromAst(n: PNode, file: string, tags: var seq[Tag],
   else:
     discard
 
-proc parseNimFile(conf: ConfigRef, cache: IdentCache, file: string): PNode =
+proc collectImportPath(n: PNode, paths: var seq[string]) =
+  if n.isNil:
+    return
+  case n.kind
+  of nkIdent, nkSym:
+    let name = nodeName(n)
+    if name.len > 0:
+      paths.add name
+  of nkStrLit, nkRStrLit, nkTripleStrLit:
+    if n.strVal.len > 0:
+      paths.add n.strVal
+  of nkInfix:
+    if n.len == 3 and n[0].kind == nkIdent:
+      let op = nodeName(n[0])
+      if op == "/":
+        var left: seq[string] = @[]
+        var right: seq[string] = @[]
+        collectImportPath(n[1], left)
+        collectImportPath(n[2], right)
+        for l in left:
+          for r in right:
+            paths.add l & "/" & r
+      elif op == "as":
+        collectImportPath(n[1], paths)
+  of nkPrefix:
+    if n.len == 2 and n[0].kind == nkIdent:
+      let op = nodeName(n[0])
+      var children: seq[string] = @[]
+      collectImportPath(n[1], children)
+      for child in children:
+        paths.add op & child
+  of nkBracket:
+    for i in 0 ..< n.len:
+      collectImportPath(n[i], paths)
+  else:
+    discard
+
+proc collectImportsFromAst(n: PNode, imports: var seq[string]) =
+  if n.isNil:
+    return
+  case n.kind
+  of nkImportStmt, nkIncludeStmt:
+    for i in 0 ..< n.len:
+      collectImportPath(n[i], imports)
+  of nkImportExceptStmt, nkFromStmt:
+    if n.len > 0:
+      collectImportPath(n[0], imports)
+  else:
+    discard
+  if n.kind > nkNilLit:
+    for i in 0 ..< n.len:
+      collectImportsFromAst(n[i], imports)
+
+proc parseNimContent(conf: ConfigRef, cache: IdentCache, file, content: string,
+                     errorHandler: ErrorHandler = nil): PNode =
+  ## Parse in-memory source through the compiler's syntaxes pipeline so
+  ## UTF-8 BOMs, shebangs, and `#?` source filters are handled consistently.
   let abs = AbsoluteFile(absolutePath(file))
   let idx = fileInfoIdx(conf, abs)
-  result = syntaxes.parseFile(idx, cache, conf)
+  var p: Parser = default(Parser)
+  if errorHandler != nil:
+    p.lex.errorHandler = errorHandler
+  openParser(p, idx, llStreamOpen(content), cache, conf)
+  result = parseAll(p)
+  closeParser(p)
 
 proc ignoreParseMessage(conf: ConfigRef; info: TLineInfo; msg: TMsgKind;
                         arg: string) {.gcsafe.} =
   discard
 
+proc collectFileInfoForString*(conf: ConfigRef, cache: IdentCache,
+    file, content: string, includePrivate = false): FileInfo =
+  ## Parse Nim source held in memory and collect tags and import paths.
+  try:
+    let ast = parseNimContent(conf, cache, file, content, ignoreParseMessage)
+    if ast.isNil:
+      return
+    collectTagsFromAst(ast, file, result.tags, includePrivate)
+    collectImportsFromAst(ast, result.imports)
+    let lines = content.splitLines()
+    for tag in result.tags.mitems:
+      let lineIdx = tag.line - 1
+      if lineIdx >= 0 and lineIdx < lines.len:
+        tag.col = byteColToUtf16Col(lines[lineIdx], tag.col)
+  except ValueError, IOError, OSError:
+    discard
+
 proc collectTagsForString*(conf: ConfigRef, cache: IdentCache, file, content: string,
     includePrivate = false): seq[Tag] =
   ## Parse Nim source held in memory and collect its tags.
+  result = collectFileInfoForString(conf, cache, file, content, includePrivate).tags
+
+proc collectImportsForString*(conf: ConfigRef, cache: IdentCache, file,
+    content: string): seq[string] =
+  ## Parse Nim source held in memory and collect its imported module paths.
   try:
-    let ast = parseString(content, cache, conf, file, 0, ignoreParseMessage)
-    if ast.isNil:
-      return
-    collectTagsFromAst(ast, file, result, includePrivate)
+    let ast = parseNimContent(conf, cache, file, content, ignoreParseMessage)
+    if not ast.isNil:
+      collectImportsFromAst(ast, result)
   except ValueError, IOError, OSError:
     discard
 
@@ -368,17 +455,20 @@ proc collectSyntaxDiagnostics*(conf: ConfigRef, cache: IdentCache, file,
     content: string): seq[SyntaxDiagnostic] =
   ## Parse Nim source in memory and return syntax errors reported by the parser.
   var diags: seq[SyntaxDiagnostic] = @[]
+  let lines = content.splitLines()
   let handler: ErrorHandler = proc (conf: ConfigRef; info: TLineInfo;
                                     msg: TMsgKind; arg: string) =
     if msg in errMin..errMax:
       let text = if arg.len > 0: arg else: $msg
+      let lineIdx = max(0, int(info.line) - 1)
+      let lineText = if lineIdx < lines.len: lines[lineIdx] else: ""
       diags.add SyntaxDiagnostic(
         message: "Syntax error: " & text,
-        line: max(0, int(info.line) - 1),
-        col: max(0, int(info.col))
+        line: lineIdx,
+        col: byteColToUtf16Col(lineText, max(0, int(info.col)))
       )
   try:
-    discard parseString(content, cache, conf, file, 0, handler)
+    discard parseNimContent(conf, cache, file, content, handler)
   except ValueError, IOError, OSError:
     diags.add SyntaxDiagnostic(
       message: "Syntax error: " & getCurrentExceptionMsg(),
